@@ -316,59 +316,17 @@ final class ClaudePhoneApprovalTests: XCTestCase {
         await rig.connector.stop()
     }
 
-    // MARK: - 宿主派的无人值守轮次（AgentRunContext.unattended）
-
-    func testUnattendedTurnAllowsWithoutCardOrNotificationEvenWithoutProjectAutoApprove() async throws {
-        let rig = try makeRig()
-        let events = await rig.store.events()
-        let notified = Locked<[Notify]>([])
-        let pending = Locked(false)
-        let collector = Task {
-            for await event in events {
-                if let notify = event.notify { notified.withLock { $0.append(notify) } }
-                if event.task?.pendingRequest != nil { pending.withLock { $0 = true } }
-            }
-        }
-        defer { collector.cancel() }
-
-        _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await rig.connector.start(projectPath: rig.project.path, prompt: "员工干活", images: [])
-        }
-        let response = try await answer(rig)
-        XCTAssertEqual(response["behavior"] as? String, "allow")
-        await assertEventually(timeout: 5) { await rig.store.task(id: "claude:sess-auto")?.status == .completed }
-        XCTAssertFalse(pending.current, "无人值守的轮次不建 pendingRequest")
-        XCTAssertFalse(notified.current.contains { $0.category == .taskApproval }, "也不推审批通知")
-        let record = await rig.store.task(id: "claude:sess-auto")
-        XCTAssertNil(record?.autoApprove, "不碰项目级的自动批准开关")
-        await rig.connector.stop()
-    }
-
-    /// 无人值守的一轮在后台开了子代理（`Agent` 的 `run_in_background`）：主轮的 `result` 先出来，子代理要审批时 stdin 得还开着，
+    /// 这一轮在后台开了子代理（`Agent` 的 `run_in_background`）：主轮的 `result` 先出来，子代理要审批时 stdin 得还开着，
     /// 否则 claude 报 "Tool permission request failed: Stream closed"，这一轮跑不了命令、改不了文件。
-    func testUnattendedBackgroundWorkAfterTheResultStillGetsApproved() async throws {
+    func testBackgroundWorkAfterTheResultStillGetsApproved() async throws {
         let rig = try makeRig(background: true)
-        _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await rig.connector.start(projectPath: rig.project.path, prompt: "员工干活", images: [])
-        }
+        await rig.store.setAutoApprove(true, project: rig.project.path)
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "后台干活", images: [])
         let response = try await answer(rig)
         XCTAssertEqual(response["behavior"] as? String, "allow")
         await assertEventually(timeout: 5) { await rig.store.task(id: "claude:sess-auto")?.status == .completed }
         let record = await rig.store.task(id: "claude:sess-auto")
         XCTAssertEqual(record?.lastMessage, "done", "跑完后台那一轮才收尾")
-        await rig.connector.stop()
-    }
-
-    func testUnattendedTurnRefusesQuestions() async throws {
-        let rig = try makeRig(tool: "AskUserQuestion", input: ["questions": [
-            ["question": "选哪个？", "header": "方案", "multiSelect": false, "options": [["label": "A"]]],
-        ]])
-        _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await rig.connector.start(projectPath: rig.project.path, prompt: "员工干活", images: [])
-        }
-        let response = try await answer(rig)
-        XCTAssertEqual(response["behavior"] as? String, "deny")
-        XCTAssertEqual(response["message"] as? String, AgentRunContext.unattendedQuestionRefusal)
         await rig.connector.stop()
     }
 

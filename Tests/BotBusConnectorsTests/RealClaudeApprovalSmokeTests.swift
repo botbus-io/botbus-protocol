@@ -64,9 +64,9 @@ final class RealClaudeApprovalSmokeTests: XCTestCase {
         await connector.stop()
     }
 
-    /// 无人值守的轮次在后台开了命令：主轮的 `result` 先出来，命令跑完 claude 自己再起一轮，
-    /// 那一轮要审批的 `touch` 也得放行。stdin 在第一个 `result` 就关的话，它报 "Stream closed"，文件建不出来。
-    func testUnattendedBackgroundWorkWithRealClaude() async throws {
+    /// 开了自动批准的项目里，这一轮在后台开了命令：主轮的 `result` 先出来，命令跑完 claude 自己再起一轮，
+    /// 那一轮要审批的 `cp` 也得放行。stdin 在第一个 `result` 就关的话，它报 "Stream closed"，文件建不出来。
+    func testBackgroundWorkWithRealClaude() async throws {
         let real = ProcessInfo.processInfo.environment["BOTBUS_REAL_CLAUDE"] ?? ""
         try XCTSkipIf(real.isEmpty, "set BOTBUS_REAL_CLAUDE=<path to claude>")
         let directory = FileManager.default.temporaryDirectory
@@ -87,15 +87,14 @@ final class RealClaudeApprovalSmokeTests: XCTestCase {
         let connector = ClaudeConnector(store: store,
                                         paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
                                         binary: { wrapper.path })
-        let outcome = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await connector.start(
-                projectPath: project.path,
-                prompt: "Step 1: call the Bash tool with run_in_background=true and command `sleep 6 && date +%s > stamp.txt`. "
-                    + "Step 2: end your turn right away by replying 'started'. Do not wait, poll, sleep or read files. "
-                    + "Later, when you are notified the background command finished, call the Bash tool (foreground) "
-                    + "with command `cp stamp.txt marker.txt`, then reply 'done'.",
-                images: [])
-        }
+        await store.setAutoApprove(true, project: project.path)
+        let outcome = try await connector.start(
+            projectPath: project.path,
+            prompt: "Step 1: call the Bash tool with run_in_background=true and command `sleep 6 && date +%s > stamp.txt`. "
+                + "Step 2: end your turn right away by replying 'started'. Do not wait, poll, sleep or read files. "
+                + "Later, when you are notified the background command finished, call the Bash tool (foreground) "
+                + "with command `cp stamp.txt marker.txt`, then reply 'done'.",
+            images: [])
         let taskId = "claude:\(outcome.taskId)"
         await assertEventually(timeout: 180) { await store.task(id: taskId)?.status == .completed }
         let record = await store.task(id: taskId)

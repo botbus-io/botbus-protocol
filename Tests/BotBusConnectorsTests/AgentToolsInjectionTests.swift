@@ -73,31 +73,6 @@ final class AgentToolsInjectionTests: XCTestCase {
         XCTAssertEqual(reused?.token, fresh.token)
     }
 
-    /// 宿主自己派的活：预签的 token、换掉的说明文字、追加的环境变量都只作用于带着上下文的这次调用。
-    func testRunContextOverridesTokenInstructionsAndEnvironment() async throws {
-        let registry = TaskContextRegistry()
-        let usable = AgentToolsConfiguration(cliPath: anyExecutablePath, toolsURL: "http://127.0.0.1:1")
-        let preset = await registry.issue()
-        let context = AgentRunContext(token: preset, instructions: "你是这台电脑上的开发助手", unattended: true,
-                                      environment: ["RUN_LABEL": "dev", "BOTBUS_TASK_TOKEN": "spoofed"])
-        let made = await AgentRunContext.$current.withValue(context) {
-            await AgentToolsInjection.make(usable, registry: registry)
-        }
-        let injection = try XCTUnwrap(made)
-        XCTAssertEqual(injection.token, preset)
-        XCTAssertEqual(injection.instructions, "你是这台电脑上的开发助手")
-        XCTAssertEqual(injection.cliOnlyInstructions, "你是这台电脑上的开发助手")
-        XCTAssertEqual(injection.environment["RUN_LABEL"], "dev")
-        XCTAssertEqual(injection.environment["BOTBUS_TASK_TOKEN"], preset, "注入的三个变量优先")
-        XCTAssertTrue(injection.mcpConfigJSON().contains("RUN_LABEL"))
-        XCTAssertTrue(injection.claudeArguments().contains("你是这台电脑上的开发助手"))
-
-        let plain = await AgentToolsInjection.make(usable, registry: registry)
-        XCTAssertNotEqual(plain?.token, preset, "上下文之外照常签发")
-        XCTAssertNil(plain?.environment["RUN_LABEL"])
-        XCTAssertTrue(plain?.instructions.hasPrefix("This task was sent from the user's phone") == true)
-    }
-
     // MARK: - Claude 命令行
 
     func testClaudeArgumentsWithoutInjection() {
@@ -218,107 +193,6 @@ final class AgentToolsInjectionTests: XCTestCase {
         let rebound = await registry.resolve(token, wait: 0)
         XCTAssertEqual(rebound, "claude:fork-1")
         await connector.stop()
-    }
-
-    /// 宿主派的无人值守轮次以最高权限跑：`--permission-mode bypassPermissions` 排在可变参数之前，不会被 `--allowedTools` 吞掉。
-    func testClaudeBypassModeComesBeforeTheVariadicFlags() throws {
-        let value = injection()
-        let arguments = ClaudeConnector.arguments(resuming: nil, injection: value, name: "员工", bypassPermissions: true)
-        XCTAssertEqual(Array(arguments.prefix(4)), ["-p", "--name=员工", "--permission-mode", "bypassPermissions"])
-        XCTAssertEqual(Array(arguments[4..<(4 + value.claudeArguments().count)]), value.claudeArguments())
-        XCTAssertFalse(ClaudeConnector.arguments(resuming: nil, injection: value).contains("--permission-mode"))
-    }
-
-    /// 只有无人值守的轮次用 bypass；以 root 跑时 claude 拒绝这个模式（直接退出），不带，审批照旧由连接器放行。
-    func testClaudeBypassesPermissionsOnlyForUnattendedTurnsAndNotAsRoot() {
-        XCTAssertTrue(ClaudeConnector.bypassesPermissions(unattended: true, isRoot: false))
-        XCTAssertFalse(ClaudeConnector.bypassesPermissions(unattended: true, isRoot: true))
-        XCTAssertFalse(ClaudeConnector.bypassesPermissions(unattended: false, isRoot: false))
-    }
-
-    /// 无人值守的轮次（`AgentRunContext.unattended`）新建与续聊都带 bypass；手机起的一轮不带，照常审批。
-    func testUnattendedClaudeTurnsRunInBypassModeButPhoneTurnsDoNot() async throws {
-        let directory = try tempDirectory()
-        let claude = try fakeClaude(in: directory)
-        let store = makeClaudeStore()
-        let connector = ClaudeConnector(store: store,
-                                        paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
-                                        binary: { claude.path })
-        let expected = !ClaudeConnector.runsAsRoot
-        _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await connector.start(projectPath: directory.path, prompt: "员工干活")
-        }
-        XCTAssertEqual(try recorded(directory, "sess-1").arguments.contains("bypassPermissions"), expected)
-        await assertEventually(timeout: 5) { await store.task(id: "claude:sess-1")?.status == .completed }
-        _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {
-            try await connector.followUp(taskId: "claude:sess-1", prompt: "接着干")
-        }
-        XCTAssertEqual(try recorded(directory, "fork-1").arguments.contains("bypassPermissions"), expected)
-        await connector.stop()
-
-        let phone = try tempDirectory()
-        let phoneClaude = try fakeClaude(in: phone)
-        let phoneConnector = ClaudeConnector(store: makeClaudeStore(),
-                                             paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
-                                             binary: { phoneClaude.path })
-        _ = try await phoneConnector.start(projectPath: phone.path, prompt: "手机上新建")
-        XCTAssertFalse(try recorded(phone, "sess-1").arguments.contains("--permission-mode"))
-        await phoneConnector.stop()
-    }
-
-    /// 账号池：BotBus 起的这一轮带账号环境（只给 claude 进程，空串 = 去掉继承来的），自定义接口的模型不对 Claude 的列表；
-    /// 之后手机的续聊（没有上下文）沿用同一份环境和模型，不会换回本机登录的账号。
-    func testProcessEnvironmentAndAnyModelStickToTheSession() async throws {
-        let directory = try tempDirectory()
-        let record = directory.path
-        let claude = try executable("claude", in: directory, script: """
-        #!/bin/sh
-        sid="sess-1"
-        for a in "$@"; do [ "$a" = "--resume" ] && sid="fork-1"; done
-        for a in "$@"; do printf '%s\\0' "$a"; done > "\(record)/$sid.args"
-        printf '%s|%s|%s' "$ANTHROPIC_BASE_URL" "$ANTHROPIC_AUTH_TOKEN" "${PROFILE_PROBE-unset}" > "\(record)/$sid.env"
-        head -n 1 > /dev/null
-        echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
-        echo '{"type":"result","subtype":"success","result":"done"}'
-        sleep 0.5
-        """)
-        setTestEnvironment("PROFILE_PROBE", "inherited")
-        defer { setTestEnvironment("PROFILE_PROBE", nil) }
-        let store = makeClaudeStore()
-        let connector = ClaudeConnector(store: store,
-                                        paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
-                                        binary: { claude.path })
-        let context = AgentRunContext(unattended: true,
-                                      processEnvironment: ["ANTHROPIC_BASE_URL": "https://api.example.com",
-                                                           "ANTHROPIC_AUTH_TOKEN": "sk-1", "PROFILE_PROBE": ""],
-                                      acceptsAnyModel: true)
-        _ = try await AgentRunContext.$current.withValue(context) {
-            try await connector.start(projectPath: directory.path, prompt: "员工干活", images: [],
-                                      selection: ModelSelection(model: "my-model"))
-        }
-        let env = { (sid: String) in try String(contentsOf: directory.appendingPathComponent("\(sid).env"), encoding: .utf8) }
-        let args = { (sid: String) -> [String] in
-            let data = try Data(contentsOf: directory.appendingPathComponent("\(sid).args"))
-            return data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
-        }
-        XCTAssertEqual(try env("sess-1"), "https://api.example.com|sk-1|unset", "空串的变量从继承的环境里去掉")
-        XCTAssertTrue(try args("sess-1").contains("my-model"))
-        await assertEventually(timeout: 5) { await store.task(id: "claude:sess-1")?.status == .completed }
-        _ = try await connector.followUp(taskId: "claude:sess-1", prompt: "手机上接着问")
-        XCTAssertEqual(try env("fork-1"), "https://api.example.com|sk-1|unset", "手机续聊沿用这条会话的账号")
-        XCTAssertTrue(try args("fork-1").contains("my-model"))
-        await connector.stop()
-
-        // 没有担保时，列表里没有的模型照旧不收。
-        let plain = ClaudeConnector(store: makeClaudeStore(),
-                                    paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
-                                    binary: { claude.path })
-        do {
-            _ = try await plain.start(projectPath: directory.path, prompt: "x", images: [], selection: ModelSelection(model: "my-model"))
-            XCTFail("不认识的模型应该报错")
-        } catch {}
-        XCTAssertThrowsError(try ClaudeConnector.resolve(ModelSelection(model: "-x"), current: nil, acceptsAnyModel: true))
-        await plain.stop()
     }
 
     func testClaudeWithoutToolsInheritsEnvironmentButNotToolVariables() async throws {
@@ -529,13 +403,9 @@ final class AgentToolsInjectionTests: XCTestCase {
             XCTAssertEqual(Set(environment.keys).subtracting(["PATH"]),
                            ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "HOME"])
         }
-        let endpoint = AgentRunContext.applying(["ANTHROPIC_BASE_URL": "http://192.168.8.65:8080", "ANTHROPIC_AUTH_TOKEN": "sk-x",
-                                                 "CLAUDE_CODE_OAUTH_TOKEN": ""],
-                                                to: ClaudeConnector.environment(adding: ClaudeConnector.streamEnvironment,
-                                                                                to: claudeSession))
-        XCTAssertEqual(endpoint["ANTHROPIC_AUTH_TOKEN"], "sk-x")
-        XCTAssertNil(endpoint["CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH"])
-        XCTAssertEqual(endpoint["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"], "1", "我们自己加的 CLAUDE_CODE_* 在剔之后叠上")
+        let streamed = ClaudeConnector.environment(adding: ClaudeConnector.streamEnvironment, to: claudeSession)
+        XCTAssertNil(streamed["CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH"])
+        XCTAssertEqual(streamed["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"], "1", "我们自己加的 CLAUDE_CODE_* 在剔之后叠上")
     }
 
     func testClaudeVariablesSurviveOutsideAClaudeSession() {

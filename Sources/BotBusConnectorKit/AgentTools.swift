@@ -46,58 +46,6 @@ public enum AgentToolsInstructions {
     }
 }
 
-/// 不经手机、由宿主自己发起的一轮（例如电脑端按计划派给 agent 的活）的附加要求。
-///
-/// 调用方在发起 `startTask` / `followUp` 的那个任务里 `AgentRunContext.$current.withValue(…)`，再交给
-/// `CommandDispatcher.handle(_:)`：分发器与连接器在同一条调用链上（含分发器为去重开的子任务），task-local 一路传下去。
-/// 只作用于这一次调用，连接器自己之后起的轮次（排队的续聊、重启后自动 resume）读不到它。
-public struct AgentRunContext: Sendable, Hashable {
-    /// 预先签发的 token（`TaskContextRegistry.issue()`），注入时用它代替新签发的；调用方据此把工具请求对回自己的记录。
-    /// nil = 照常签发。
-    public var token: String?
-    /// 替换注入给 agent 的说明文字（默认那段说的是「任务来自用户手机」）。nil = 默认说明。
-    public var instructions: String?
-    /// 无人值守：这一轮的审批由连接器直接放行，向用户提问的工具直接拒绝——没有人会来回答。
-    /// 目前 Claude 与 Codex 连接器认它；别的连接器照常把审批交给手机。
-    public var unattended: Bool
-    /// 追加给 agent 进程与 `botbus` MCP server 的环境变量（与 `BOTBUS_*` 三个变量一起注入，同名时它们优先）。
-    public var environment: [String: String]
-    /// 只给 agent 进程本身的环境变量（不进 MCP 配置、不给 `botbus` MCP server）：这一轮用哪个账号或接口，
-    /// 比如 `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`CODEX_HOME`。值为空串 = 从继承来的环境里去掉这个变量
-    ///（免得宿主环境里的 `ANTHROPIC_API_KEY` 盖过这一轮的令牌）。Claude 连接器把它记在会话上，之后这条会话的续聊
-    ///（手机发的也算）沿用，直到连接器重启；Codex 只用于 `codex exec` 起的这一轮（续聊走 app-server，用本机登录）。
-    public var processEnvironment: [String: String]
-    /// 模型名由调用方担保（自定义接口的模型不在连接器报的列表里）：连接器只查写法（`ModelOption.isValidId`），不对列表。
-    public var acceptsAnyModel: Bool
-
-    public init(token: String? = nil, instructions: String? = nil, unattended: Bool = false,
-                environment: [String: String] = [:], processEnvironment: [String: String] = [:],
-                acceptsAnyModel: Bool = false) {
-        self.token = token
-        self.instructions = instructions
-        self.unattended = unattended
-        self.environment = environment
-        self.processEnvironment = processEnvironment
-        self.acceptsAnyModel = acceptsAnyModel
-    }
-
-    /// 把 `processEnvironment` 叠到一份完整的子进程环境上：非空的设上，空串的去掉。
-    public static func applying(_ overrides: [String: String], to base: [String: String]) -> [String: String] {
-        var result = base
-        for (key, value) in overrides {
-            if value.isEmpty { result.removeValue(forKey: key) } else { result[key] = value }
-        }
-        return result
-    }
-
-    @TaskLocal public static var current: AgentRunContext?
-
-    /// 拒绝提问时回给 agent 的话（无人值守的轮次）。
-    public static let unattendedQuestionRefusal =
-        "Nobody is watching this run, so questions cannot be answered. Decide on your own, or leave a message "
-        + "for the person through the tools described in your instructions, then finish."
-}
-
 /// 一次注入的全部内容：配置 + 这条任务的 token。连接器据此拼 Claude 的命令行或 Codex 的线程参数。
 public struct AgentToolsInjection: Sendable, Hashable {
     public static let mcpServerName = "botbus"
@@ -122,8 +70,8 @@ public struct AgentToolsInjection: Sendable, Hashable {
     /// 那个会话塞给子进程的变量：会话 id、宿主的消息 socket 与令牌、`CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH`、
     /// `CLAUDE_CODE_ENTRYPOINT`、账号与组织 id……原样传给我们起的 claude，它会把自己当成那个会话的子会话，
     /// 用宿主会话的 Anthropic 登录令牌发请求：`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 被盖掉，
-    /// 自定义接口回 401、账号池的账号也换不过去。只在带 `CLAUDECODE` 时剔（这时整组 `CLAUDE_CODE_*` 都是那个会话设的，
-    /// 分不出哪些是用户自己的配置），`CLAUDE_CODE_OAUTH_TOKEN` 是登录用的，留着（账号池需要时自己覆盖）。
+    /// 用户自己配的接口回 401。只在带 `CLAUDECODE` 时剔（这时整组 `CLAUDE_CODE_*` 都是那个会话设的，
+    /// 分不出哪些是用户自己的配置），`CLAUDE_CODE_OAUTH_TOKEN` 是登录用的，留着。
     static func isClaudeSessionVariable(_ name: String) -> Bool {
         if name == "CLAUDE_CODE_OAUTH_TOKEN" { return false }
         return ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT"].contains(name)
@@ -132,38 +80,17 @@ public struct AgentToolsInjection: Sendable, Hashable {
 
     public var configuration: AgentToolsConfiguration
     public var token: String
-    /// 替换默认说明文字（`AgentRunContext.instructions`）；nil = 默认那段。
-    public var customInstructions: String?
-    /// 追加的环境变量（`AgentRunContext.environment`）。
-    public var extraEnvironment: [String: String]
 
-    public init(configuration: AgentToolsConfiguration, token: String, customInstructions: String? = nil,
-                extraEnvironment: [String: String] = [:]) {
+    public init(configuration: AgentToolsConfiguration, token: String) {
         self.configuration = configuration
         self.token = token
-        self.customInstructions = customInstructions
-        self.extraEnvironment = extraEnvironment
     }
 
     /// 配置可用时签发（或续聊时复用）一个 token，否则 nil = 不注入。
-    /// 当前任务带着 `AgentRunContext` 时用它预签的 token 与说明文字。
     /// - Parameter reusing: 续聊的任务 id；它之前签过 token 就沿用，agent 手里那份一直有效。
     public static func make(_ configuration: AgentToolsConfiguration?, registry: TaskContextRegistry,
                             reusing taskId: String? = nil) async -> AgentToolsInjection? {
         guard let configuration, configuration.isUsable else { return nil }
-        if let context = AgentRunContext.current,
-           context.token != nil || context.instructions != nil || !context.environment.isEmpty {
-            var token: String
-            if let preset = context.token {
-                token = preset
-            } else if let taskId, let existing = await registry.token(for: taskId) {
-                token = existing
-            } else {
-                token = await registry.issue()
-            }
-            return AgentToolsInjection(configuration: configuration, token: token,
-                                       customInstructions: context.instructions, extraEnvironment: context.environment)
-        }
         if let taskId, let existing = await registry.token(for: taskId) {
             return AgentToolsInjection(configuration: configuration, token: existing)
         }
@@ -172,18 +99,14 @@ public struct AgentToolsInjection: Sendable, Hashable {
 
     /// 三个环境变量：子进程（Claude 的 shell、Codex 的 shell 与 MCP server）都靠它们找到工具服务器。
     public var environment: [String: String] {
-        extraEnvironment.merging([Self.toolsURLVariable: configuration.toolsURL,
-                                  Self.taskTokenVariable: token,
-                                  Self.cliVariable: configuration.cliPath]) { _, injected in injected }
+        [Self.toolsURLVariable: configuration.toolsURL,
+         Self.taskTokenVariable: token,
+         Self.cliVariable: configuration.cliPath]
     }
 
-    public var instructions: String {
-        customInstructions ?? AgentToolsInstructions.text(cliPath: configuration.cliPath)
-    }
-    /// 只有 shell、没有 MCP 的 agent（Pi、Hermes 的 `-q`）用这一份。替换过的说明原样给（调用方自己要写清 CLI 的用法）。
-    public var cliOnlyInstructions: String {
-        customInstructions ?? AgentToolsInstructions.text(cliPath: configuration.cliPath, mcp: false)
-    }
+    public var instructions: String { AgentToolsInstructions.text(cliPath: configuration.cliPath) }
+    /// 只有 shell、没有 MCP 的 agent（Pi、Hermes 的 `-q`）用这一份。
+    public var cliOnlyInstructions: String { AgentToolsInstructions.text(cliPath: configuration.cliPath, mcp: false) }
 
     /// `claude -p` 的追加参数。**必须放在 prompt 位置参数之后**：`--mcp-config` / `--allowedTools`
     /// 是可变参数，会把后面的位置参数当成自己的值吞掉；调用方随后再接 `--output-format` 等 `--flag` 来收尾。
