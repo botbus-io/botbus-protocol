@@ -172,7 +172,7 @@ public actor LocalHookServer {
     let portFileName: String?
     let requestedPort: UInt16?
     let maxBodyBytes: Int
-    /// 收哪些方法（大写）。hook 与工具服务器只收 POST；本机网页（例如团队看板）还要 GET 等。
+    /// 收哪些方法（大写）。hook 与工具服务器只收 POST；本机网页还要 GET 等。
     let allowedMethods: Set<String>
     let errorResponder: ErrorResponder
     let sharedSecret: SharedSecret?

@@ -2,7 +2,7 @@ import Foundation
 import BotBusProtocol
 import BotBusConnectorKit
 
-// 宿主自己派的无人值守轮次（`AgentRunContext.unattended`，团队看板的员工）不走 app-server，而是起一次
+// 宿主自己派的无人值守轮次（`AgentRunContext.unattended`）不走 app-server，而是起一次
 // `codex exec --json`——Codex 命令行的非交互模式：
 //
 // - **不进 Codex 桌面**。app-server 起的线程一律记成 `vscode` 来源（交互会话），桌面 App 的会话列表会把它们
@@ -207,7 +207,7 @@ enum CodexExec {
     }
 
     /// `turn.failed` 的原文 → 协议 3.7 的诊断。exec 不带 app-server 的 `codexErrorInfo`，只能认原文：
-    /// 401 是没登录或登录失效（手机与团队看板都让人重新 `codex login`），额度 / 限流是 usageLimit。
+    /// 401 是没登录或登录失效（让人重新 `codex login`），额度 / 限流是 usageLimit。
     static func diagnosis(message: String?) -> FailureDiagnosis? {
         guard let message = message?.lowercased(), !message.isEmpty else { return nil }
         if message.contains("401 unauthorized") || message.contains("not logged in")

@@ -337,7 +337,7 @@ public actor CodexConnector: TaskConnector {
         // 在 `thread/start` 之前就查：选错了不该先建出一条空线程。
         try validate(selection, threadId: nil)
 
-        // 宿主派的无人值守轮次（团队员工）走 `codex exec`：命令行版本，会话不进 Codex 桌面（见 `CodexExec.swift`）。
+        // 宿主派的无人值守轮次走 `codex exec`：命令行版本，会话不进 Codex 桌面（见 `CodexExec.swift`）。
         if !text.isEmpty, AgentRunContext.current?.unattended == true, let launcher = execLauncher() {
             return try await startExec(launcher: launcher, path: path, text: text, images: images, selection: selection)
         }

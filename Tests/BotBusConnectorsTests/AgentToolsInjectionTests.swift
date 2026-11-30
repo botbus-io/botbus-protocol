@@ -73,28 +73,28 @@ final class AgentToolsInjectionTests: XCTestCase {
         XCTAssertEqual(reused?.token, fresh.token)
     }
 
-    /// 宿主自己派的活（团队看板）：预签的 token、换掉的说明文字、追加的环境变量都只作用于带着上下文的这次调用。
+    /// 宿主自己派的活：预签的 token、换掉的说明文字、追加的环境变量都只作用于带着上下文的这次调用。
     func testRunContextOverridesTokenInstructionsAndEnvironment() async throws {
         let registry = TaskContextRegistry()
         let usable = AgentToolsConfiguration(cliPath: anyExecutablePath, toolsURL: "http://127.0.0.1:1")
         let preset = await registry.issue()
-        let context = AgentRunContext(token: preset, instructions: "你是团队的开发", unattended: true,
-                                      environment: ["BOTBUS_TEAM_MEMBER": "dev", "BOTBUS_TASK_TOKEN": "spoofed"])
+        let context = AgentRunContext(token: preset, instructions: "你是这台电脑上的开发助手", unattended: true,
+                                      environment: ["RUN_LABEL": "dev", "BOTBUS_TASK_TOKEN": "spoofed"])
         let made = await AgentRunContext.$current.withValue(context) {
             await AgentToolsInjection.make(usable, registry: registry)
         }
         let injection = try XCTUnwrap(made)
         XCTAssertEqual(injection.token, preset)
-        XCTAssertEqual(injection.instructions, "你是团队的开发")
-        XCTAssertEqual(injection.cliOnlyInstructions, "你是团队的开发")
-        XCTAssertEqual(injection.environment["BOTBUS_TEAM_MEMBER"], "dev")
+        XCTAssertEqual(injection.instructions, "你是这台电脑上的开发助手")
+        XCTAssertEqual(injection.cliOnlyInstructions, "你是这台电脑上的开发助手")
+        XCTAssertEqual(injection.environment["RUN_LABEL"], "dev")
         XCTAssertEqual(injection.environment["BOTBUS_TASK_TOKEN"], preset, "注入的三个变量优先")
-        XCTAssertTrue(injection.mcpConfigJSON().contains("BOTBUS_TEAM_MEMBER"))
-        XCTAssertTrue(injection.claudeArguments().contains("你是团队的开发"))
+        XCTAssertTrue(injection.mcpConfigJSON().contains("RUN_LABEL"))
+        XCTAssertTrue(injection.claudeArguments().contains("你是这台电脑上的开发助手"))
 
         let plain = await AgentToolsInjection.make(usable, registry: registry)
         XCTAssertNotEqual(plain?.token, preset, "上下文之外照常签发")
-        XCTAssertNil(plain?.environment["BOTBUS_TEAM_MEMBER"])
+        XCTAssertNil(plain?.environment["RUN_LABEL"])
         XCTAssertTrue(plain?.instructions.hasPrefix("This task was sent from the user's phone") == true)
     }
 
@@ -220,7 +220,7 @@ final class AgentToolsInjectionTests: XCTestCase {
         await connector.stop()
     }
 
-    /// 团队看板的员工（无人值守）以最高权限跑：`--permission-mode bypassPermissions` 排在可变参数之前，不会被 `--allowedTools` 吞掉。
+    /// 宿主派的无人值守轮次以最高权限跑：`--permission-mode bypassPermissions` 排在可变参数之前，不会被 `--allowedTools` 吞掉。
     func testClaudeBypassModeComesBeforeTheVariadicFlags() throws {
         let value = injection()
         let arguments = ClaudeConnector.arguments(resuming: nil, injection: value, name: "员工", bypassPermissions: true)
@@ -236,7 +236,7 @@ final class AgentToolsInjectionTests: XCTestCase {
         XCTAssertFalse(ClaudeConnector.bypassesPermissions(unattended: false, isRoot: false))
     }
 
-    /// 员工（`AgentRunContext.unattended`）新建与续聊都带 bypass；手机起的一轮不带，照常审批。
+    /// 无人值守的轮次（`AgentRunContext.unattended`）新建与续聊都带 bypass；手机起的一轮不带，照常审批。
     func testUnattendedClaudeTurnsRunInBypassModeButPhoneTurnsDoNot() async throws {
         let directory = try tempDirectory()
         let claude = try fakeClaude(in: directory)
@@ -496,7 +496,7 @@ final class AgentToolsInjectionTests: XCTestCase {
     // MARK: - 继承来的工具变量（宿主从某个 agent 会话里起来时）
 
     private let inherited = ["BOTBUS_TOOLS_URL": "http://127.0.0.1:9", "BOTBUS_TASK_TOKEN": "parent-token",
-                             "BOTBUS_CLI": "/parent/botbus", "BOTBUS_TEAM_MEMBER": "dev",
+                             "BOTBUS_CLI": "/parent/botbus",
                              "HOME": "/Users/me", "BOTBUS_LOG_PRIVATE": "1"]
 
     func testInheritedToolVariablesAreStrippedFromAgentEnvironment() {
@@ -509,8 +509,38 @@ final class AgentToolsInjectionTests: XCTestCase {
 
         let claude = ClaudeConnector.environment(adding: [:], to: inherited)
         XCTAssertNil(claude[AgentToolsInjection.taskTokenVariable])
-        XCTAssertNil(claude[AgentToolsInjection.teamMemberVariable])
         XCTAssertEqual(claude["HOME"], "/Users/me")
+    }
+
+    /// 宿主从 Claude 桌面会话里起来时继承的那组变量（取自真机）：留着它们，claude 会用宿主会话的登录令牌，
+    /// 自定义接口的 `ANTHROPIC_AUTH_TOKEN` 被盖掉、回 401。
+    private let claudeSession = ["CLAUDECODE": "1", "CLAUDE_PID": "71393", "CLAUDE_EFFORT": "medium", "AI_AGENT": "claude-code",
+                                 "CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "CLAUDE_CODE_SESSION_ID": "4ee83f5a",
+                                 "CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH": "1",
+                                 "CLAUDE_CODE_OAUTH_SCOPES": "user:inference", "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/cc-x",
+                                 "CLAUDE_CODE_MESSAGING_TOKEN": "secret", "CLAUDE_CODE_ACCOUNT_UUID": "ea2044ab",
+                                 "CLAUDE_AGENT_SDK_VERSION": "0.3.325", "CLAUDE_PREVIEW_CLASSIFIER_FLOOR": "1",
+                                 "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-own", "CLAUDE_CONFIG_DIR": "/Users/me/.claude-work",
+                                 "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "HOME": "/Users/me"]
+
+    func testInheritedClaudeSessionVariablesAreStripped() {
+        for environment in [ClaudeConnector.environment(adding: [:], to: claudeSession),
+                            AgentBinary.environment(for: "/opt/fake/bin/pi", base: claudeSession)] {
+            XCTAssertEqual(Set(environment.keys).subtracting(["PATH"]),
+                           ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "HOME"])
+        }
+        let endpoint = AgentRunContext.applying(["ANTHROPIC_BASE_URL": "http://192.168.8.65:8080", "ANTHROPIC_AUTH_TOKEN": "sk-x",
+                                                 "CLAUDE_CODE_OAUTH_TOKEN": ""],
+                                                to: ClaudeConnector.environment(adding: ClaudeConnector.streamEnvironment,
+                                                                                to: claudeSession))
+        XCTAssertEqual(endpoint["ANTHROPIC_AUTH_TOKEN"], "sk-x")
+        XCTAssertNil(endpoint["CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH"])
+        XCTAssertEqual(endpoint["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"], "1", "我们自己加的 CLAUDE_CODE_* 在剔之后叠上")
+    }
+
+    func testClaudeVariablesSurviveOutsideAClaudeSession() {
+        let own = ["CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8000", "HOME": "/Users/me"]
+        XCTAssertEqual(ClaudeConnector.environment(adding: [:], to: own), own, "不在 Claude 会话里时 CLAUDE_CODE_* 是用户自己的配置")
     }
 
     func testInjectedToolVariablesReplaceInheritedOnes() {
@@ -518,7 +548,6 @@ final class AgentToolsInjectionTests: XCTestCase {
         let environment = AgentBinary.environment(for: "/opt/fake/bin/pi", adding: injected, base: inherited)
         XCTAssertEqual(environment[AgentToolsInjection.taskTokenVariable], "own-token")
         XCTAssertEqual(environment[AgentToolsInjection.cliVariable], cliPath)
-        XCTAssertNil(environment[AgentToolsInjection.teamMemberVariable], "手机任务不是员工，不能看到 team_* 工具")
 
         let claude = ClaudeConnector.environment(adding: injected, to: inherited)
         XCTAssertEqual(claude[AgentToolsInjection.taskTokenVariable], "own-token")

@@ -13,7 +13,7 @@ import Foundation
 /// 什么时候能关 stdin（`onIdle`）：`result` 不等于 claude 没事做了。这一轮在后台开了子代理或命令
 /// （`Agent` / `Bash` 的 `run_in_background`）时，`result` 照常先出来，后台跑完 claude 自己再起一轮接着做；
 /// 这时 stdin 已经关了的话，子代理与接下来那一轮要审批的工具全报 "Tool permission request failed: Stream closed"
-/// （无人值守的员工因此跑不了命令、改不了文件）。所以以 claude 自己报的状态为准：
+/// （无人值守的轮次因此跑不了命令、改不了文件）。所以以 claude 自己报的状态为准：
 /// - `{"type":"system","subtype":"session_state_changed","state":"idle"}`（子进程环境带
 ///   `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` 才发）—— 后台子代理跑完、留着的 `result` 发完才到；
 /// - `{"type":"system","subtype":"background_tasks_changed","tasks":[…]}` —— 当前还活着的全部后台任务（整体替换），

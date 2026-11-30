@@ -104,17 +104,30 @@ public struct AgentToolsInjection: Sendable, Hashable {
     public static let toolsURLVariable = "BOTBUS_TOOLS_URL"
     public static let taskTokenVariable = "BOTBUS_TASK_TOKEN"
     public static let cliVariable = "BOTBUS_CLI"
-    /// 团队调度派的活才有（`TeamRunDriver` 经 `AgentRunContext.environment` 注入），`botbus mcp` 据此列出 `team_*` 工具。
-    public static let teamMemberVariable = "BOTBUS_TEAM_MEMBER"
 
-    /// 宿主进程自己从环境里继承来、但不属于这一轮的工具变量：宿主若是从某个 agent 会话（手机任务、AI 员工）的
+    /// 宿主进程自己从环境里继承来、但不属于这一轮的工具变量：宿主若是从某个 agent 会话（例如手机任务）的
     /// shell 里起来的，环境里会带着**那条**任务的 token。原样传给子 agent 等于把别人的 token 借出去，
     /// 还会让「没配工具」的一轮也能调工具服务器。起子进程前一律剔掉，需要时由 `environment` 重新注入。
-    public static let inheritedVariables = [toolsURLVariable, taskTokenVariable, cliVariable, teamMemberVariable]
+    public static let inheritedVariables = [toolsURLVariable, taskTokenVariable, cliVariable]
 
-    /// `base` 去掉 `inheritedVariables` 后的一份，连接器起子进程的环境都从它开始。
+    /// `base` 去掉 `inheritedVariables` 与继承来的 Claude Code 会话变量后的一份，连接器起子进程的环境都从它开始。
     public static func strippingInherited(_ base: [String: String]) -> [String: String] {
-        base.filter { !inheritedVariables.contains($0.key) }
+        let insideClaudeSession = base[claudeSessionMarker] != nil
+        return base.filter { !inheritedVariables.contains($0.key) && !(insideClaudeSession && isClaudeSessionVariable($0.key)) }
+    }
+
+    /// Claude Code 给它起的子进程设的标记：有它说明宿主本身是从某个 Claude Code 会话（命令行或桌面 app）里起来的。
+    static let claudeSessionMarker = "CLAUDECODE"
+
+    /// 那个会话塞给子进程的变量：会话 id、宿主的消息 socket 与令牌、`CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH`、
+    /// `CLAUDE_CODE_ENTRYPOINT`、账号与组织 id……原样传给我们起的 claude，它会把自己当成那个会话的子会话，
+    /// 用宿主会话的 Anthropic 登录令牌发请求：`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 被盖掉，
+    /// 自定义接口回 401、账号池的账号也换不过去。只在带 `CLAUDECODE` 时剔（这时整组 `CLAUDE_CODE_*` 都是那个会话设的，
+    /// 分不出哪些是用户自己的配置），`CLAUDE_CODE_OAUTH_TOKEN` 是登录用的，留着（账号池需要时自己覆盖）。
+    static func isClaudeSessionVariable(_ name: String) -> Bool {
+        if name == "CLAUDE_CODE_OAUTH_TOKEN" { return false }
+        return ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT"].contains(name)
+            || ["CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "CLAUDE_PREVIEW_"].contains(where: name.hasPrefix)
     }
 
     public var configuration: AgentToolsConfiguration

@@ -145,7 +145,7 @@ public actor CommandDispatcher {
         connectors.removeValue(forKey: kind)
     }
 
-    /// 分发器里现在有没有这一类连接器。连接器在宿主启动后异步注册，团队调度据此判断能不能派活。
+    /// 分发器里现在有没有这一类连接器。连接器在宿主启动后异步注册，宿主派活前据此判断能不能派。
     public func hasConnector(_ kind: ConnectorKind) -> Bool {
         connectors[kind] != nil
     }

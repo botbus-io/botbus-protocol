@@ -64,7 +64,7 @@ final class RealClaudeApprovalSmokeTests: XCTestCase {
         await connector.stop()
     }
 
-    /// 无人值守的轮次（团队看板的员工）在后台开了命令：主轮的 `result` 先出来，命令跑完 claude 自己再起一轮，
+    /// 无人值守的轮次在后台开了命令：主轮的 `result` 先出来，命令跑完 claude 自己再起一轮，
     /// 那一轮要审批的 `touch` 也得放行。stdin 在第一个 `result` 就关的话，它报 "Stream closed"，文件建不出来。
     func testUnattendedBackgroundWorkWithRealClaude() async throws {
         let real = ProcessInfo.processInfo.environment["BOTBUS_REAL_CLAUDE"] ?? ""

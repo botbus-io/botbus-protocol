@@ -316,7 +316,7 @@ final class ClaudePhoneApprovalTests: XCTestCase {
         await rig.connector.stop()
     }
 
-    // MARK: - 宿主派的无人值守轮次（AgentRunContext.unattended，团队看板的员工）
+    // MARK: - 宿主派的无人值守轮次（AgentRunContext.unattended）
 
     func testUnattendedTurnAllowsWithoutCardOrNotificationEvenWithoutProjectAutoApprove() async throws {
         let rig = try makeRig()
@@ -344,8 +344,8 @@ final class ClaudePhoneApprovalTests: XCTestCase {
         await rig.connector.stop()
     }
 
-    /// 员工在后台开了子代理（`Agent` 的 `run_in_background`）：主轮的 `result` 先出来，子代理要审批时 stdin 得还开着，
-    /// 否则 claude 报 "Tool permission request failed: Stream closed"，员工跑不了命令、改不了文件。
+    /// 无人值守的一轮在后台开了子代理（`Agent` 的 `run_in_background`）：主轮的 `result` 先出来，子代理要审批时 stdin 得还开着，
+    /// 否则 claude 报 "Tool permission request failed: Stream closed"，这一轮跑不了命令、改不了文件。
     func testUnattendedBackgroundWorkAfterTheResultStillGetsApproved() async throws {
         let rig = try makeRig(background: true)
         _ = try await AgentRunContext.$current.withValue(AgentRunContext(unattended: true)) {

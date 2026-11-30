@@ -15,7 +15,7 @@ public struct ClaudeListedModel: Hashable, Sendable {
     }
 }
 
-/// 协议 3.2：Claude Code 在手机上（以及团队看板的员工）能选的模型。
+/// 协议 3.2：Claude Code 在手机上能选的模型。
 ///
 /// 优先用 `claude` 自己报的列表（`list(binary:)`：起一次 `claude -p`，发控制协议的 `initialize`，应答里的 `models`
 /// 就是它 `/model` 选择器里的那份——别名、带版本的老模型、各自支持的思考强度），所以同一系列的几个版本
@@ -195,7 +195,7 @@ enum ClaudeModels {
 
     /// `initialize` 应答的 `models` 换成手机认的选项，顺序照旧。
     ///
-    /// - `default` 不收：它就是「不带 `--model`」，手机与团队看板各有自己的「默认」。
+    /// - `default` 不收：它就是「不带 `--model`」，手机有自己的「默认」。
     /// - id 过不了 `ModelOption.isValidId` 的不收（`opus[1m]` 这类带方括号的上下文档位，协议的 id 写不下）。
     /// - 强度只认 `supportsEffort` 为真且列了 `supportedEffortLevels` 的；没列的当作不能调（Haiku 4.5）。
     static func listed(_ models: [[String: Any]]) -> [ClaudeListedModel] {

@@ -140,12 +140,12 @@ final class CodexExecTests: XCTestCase {
         return try XCTUnwrap(record, "本机没有任务 \(id)", file: file, line: line)
     }
 
-    /// 团队派活的那种调用：带预签 token、换掉的说明文字、员工 id，无人值守。
-    private func startUnattended(_ rig: Rig, prompt: String = "【小明 · 开发】修登录页的 bug\n看板任务 #3",
+    /// 宿主派活的那种调用：带预签 token、换掉的说明文字、追加的环境变量，无人值守。
+    private func startUnattended(_ rig: Rig, prompt: String = "【开发】修登录页的 bug\n任务 #3",
                                  selection: ModelSelection = ModelSelection()) async throws -> ConnectorOutcome {
         let token = await rig.registry.issue()
-        let context = AgentRunContext(token: token, instructions: "你是团队的开发。\n用 \"botbus team\" 改看板。",
-                                      unattended: true, environment: ["BOTBUS_TEAM_MEMBER": "dev"])
+        let context = AgentRunContext(token: token, instructions: "你是这台电脑上的开发助手。\n用 \"botbus share\" 交付。",
+                                      unattended: true, environment: ["RUN_LABEL": "dev"])
         return try await AgentRunContext.$current.withValue(context) {
             try await rig.connector.start(projectPath: "/tmp/project", prompt: prompt, images: [], selection: selection)
         }
@@ -171,27 +171,27 @@ final class CodexExecTests: XCTestCase {
         XCTAssertEqual(arguments[arguments.firstIndex(of: "-m")! + 1], "gpt-5.5")
         let overrides = zip(arguments, arguments.dropFirst()).filter { $0.0 == "-c" }.map(\.1)
         XCTAssertTrue(overrides.contains(#"model_reasoning_effort="high""#))
-        XCTAssertTrue(overrides.contains(#"developer_instructions="你是团队的开发。\n用 \"botbus team\" 改看板。""#))
+        XCTAssertTrue(overrides.contains(#"developer_instructions="你是这台电脑上的开发助手。\n用 \"botbus share\" 交付。""#))
         // cliPath 要真实存在且可执行，注入才生效（Windows 上是 cmd.exe，反斜杠在 TOML 里转义，与 JSON 相同）。
         XCTAssertTrue(overrides.contains("mcp_servers.botbus.command=\"\(anyExecutableJSON)\""))
         XCTAssertTrue(overrides.contains(#"mcp_servers.botbus.args=["mcp"]"#))
-        XCTAssertTrue(overrides.contains(#"shell_environment_policy.set.BOTBUS_TEAM_MEMBER="dev""#))
+        XCTAssertTrue(overrides.contains(#"shell_environment_policy.set.RUN_LABEL="dev""#))
         XCTAssertTrue(overrides.contains(#"mcp_servers.botbus.env.BOTBUS_TOOLS_URL="http://127.0.0.1:9""#))
 
-        XCTAssertEqual(launch.process.prompt, "【小明 · 开发】修登录页的 bug\n看板任务 #3")
+        XCTAssertEqual(launch.process.prompt, "【开发】修登录页的 bug\n任务 #3")
         XCTAssertTrue(launch.process.inputClosed.current)
 
         // 登记成本连接器实时驱动的任务：手机上看得到、能停。
         let task = try await requireTask(rig)
         XCTAssertEqual(task.status, .running)
         XCTAssertEqual(task.origin, .watch)
-        XCTAssertEqual(task.title, "【小明 · 开发】修登录页的 bug 看板任务 #3")
+        XCTAssertEqual(task.title, "【开发】修登录页的 bug 任务 #3")
         XCTAssertEqual(task.workingDirectory, "/tmp/project")
         XCTAssertEqual(task.model, "gpt-5.5")
         XCTAssertTrue(task.controllable)
         let live = await rig.connector.liveThreadIds()
         XCTAssertEqual(live, ["exec-1"])
-        // 预签的 token 绑到这条任务上（员工的团队工具据此对回记录）。
+        // 预签的 token 绑到这条任务上（宿主据此把工具请求对回自己的记录）。
         let bound = await rig.registry.token(for: "codex:exec-1")
         XCTAssertNotNil(bound)
 

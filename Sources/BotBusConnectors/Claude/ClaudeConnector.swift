@@ -373,7 +373,7 @@ public actor ClaudeConnector: TaskConnector {
     /// 这一轮选的模型不在列表里时会现问一次；刚问过（这么久以内）就不再问，免得每次都等一个注定一样的答案。
     static let modelListRetryInterval: TimeInterval = 60
 
-    /// 问一次 `claude` 的模型列表并换上。宿主在连接器起来后调一次；之后手机 / 团队每次发起新一轮时，
+    /// 问一次 `claude` 的模型列表并换上。宿主在连接器起来后调一次；之后手机（或宿主）每次发起新一轮时，
     /// 过期了、换了 claude、选了列表里没有的模型都会自己重问（`refreshModels(for:)`）。没传 `modelLister` 时什么都不做。
     public func refreshModels() async {
         if let modelListing {
@@ -414,7 +414,7 @@ public actor ClaudeConnector: TaskConnector {
         }
     }
 
-    /// 手机 / 团队发起新一轮之前：看一眼 claude 换没换，模型列表该不该重问。
+    /// 手机（或宿主）发起新一轮之前：看一眼 claude 换没换，模型列表该不该重问。
     /// 这一轮选的模型不在手头的列表里（还没问到、刚换了 claude、Claude Code 新上了模型）就现问一次再判；
     /// 只是过期了的在后台重问，不让这一轮等。
     private func refreshModels(for selection: ModelSelection) async {
@@ -1527,7 +1527,7 @@ public actor ClaudeConnector: TaskConnector {
     /// `name`（只在新建时给，见 `sessionName`）写成一个 `--name=…`：名字来自用户的话，可能以 `-` 开头，
     /// 分成两个参数会被当成别的选项。
     /// `bypassPermissions`（见 `bypassesPermissions(unattended:)`）：`--permission-mode bypassPermissions`，
-    /// 团队看板的员工以最高权限干活，命令、改文件、联网都不发 `can_use_tool`；只有提问还经控制协议到（无人值守时拒掉）。
+    /// 宿主派的无人值守轮次以最高权限干活，命令、改文件、联网都不发 `can_use_tool`；只有提问还经控制协议到（无人值守时拒掉）。
     static func arguments(resuming sessionID: String?, injection: AgentToolsInjection?,
                           model: String? = nil, effort: String? = nil, name: String? = nil,
                           bypassPermissions: Bool = false) -> [String] {
@@ -1579,7 +1579,8 @@ public actor ClaudeConnector: TaskConnector {
         }
     }
 
-    /// 子进程环境：继承本进程（剔掉继承来的 `BOTBUS_*` 工具变量），再叠上注入的变量（同名以注入为准）。
+    /// 子进程环境：继承本进程（剔掉继承来的 `BOTBUS_*` 工具变量与 Claude Code 会话变量，见 `AgentToolsInjection.strippingInherited`），
+    /// 再叠上注入的变量（同名以注入为准）。
     ///
     /// 总是给出完整的一份：`Process.environment = nil` 在 macOS 26 上起出来的是**空**环境而不是继承，
     /// 没有 HOME 的 claude 读不到登录态，只会回 "Not logged in"。
@@ -1588,7 +1589,7 @@ public actor ClaudeConnector: TaskConnector {
         AgentToolsInjection.strippingInherited(base).merging(extra) { _, injected in injected }
     }
 
-    /// 宿主派的无人值守轮次（团队看板的员工）以 bypassPermissions 跑，同 Codex 员工的
+    /// 宿主派的无人值守轮次以 bypassPermissions 跑，同 Codex 无人值守轮次的
     /// `--dangerously-bypass-approvals-and-sandbox`。以 root 跑时 claude 拒绝这个模式、直接退出
     /// （"cannot be used with root/sudo privileges"，Linux 宿主可能以 root 跑），这时不带，审批照旧由 `handleControl` 一律放行。
     /// 手机续聊、排队的轮次不是无人值守，照常审批。
@@ -1626,7 +1627,7 @@ public actor ClaudeConnector: TaskConnector {
     /// stdin 是一根管道：起来后先写 `stdin`（这一轮的 user 消息），之后留着写控制协议的回答，
     /// claude 报空闲且没有后台任务（`StreamJSONReader.onIdle`）或进程退出时关掉。只看 `result` 会关早：
     /// 这一轮在后台开了子代理 / 命令时 `result` 先出来，它们与跑完后 claude 自己接着起的那一轮要审批时，
-    /// stdin 已经关了，全报 "Stream closed"，无人值守的员工因此跑不了命令、改不了文件。
+    /// stdin 已经关了，全报 "Stream closed"，无人值守的轮次因此跑不了命令、改不了文件。
     private func run(arguments: [String], workingDirectory: String,
                      environment extra: [String: String] = [:], processEnvironment: [String: String] = [:],
                      stdin: Data) async throws -> Launch {

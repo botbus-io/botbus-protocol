@@ -182,7 +182,7 @@ final class LocalHookServerTests: XCTestCase {
         XCTAssertEqual(calls.current, 1, "被畸形请求折腾过之后服务还活着")
     }
 
-    /// 本机网页（团队看板）要 GET 与自定义响应头；hook 与工具服务器保持只收 POST（上面的 405）。
+    /// 本机网页要 GET 与自定义响应头；hook 与工具服务器保持只收 POST（上面的 405）。
     func testAllowedMethodsAndExtraResponseHeaders() async throws {
         let server = LocalHookServer(supportDirectory: makeSupportDirectory(), portFileName: nil,
                                      allowedMethods: ["GET", "post", "DELETE"]) { request in
