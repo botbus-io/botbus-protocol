@@ -61,6 +61,22 @@ public final class StreamJSONReader: @unchecked Sendable {
     private var finishedCallback: (@Sendable (Result) -> Void)?
     private var controlCallback: (@Sendable (_ line: Data, _ sessionID: String?) -> Void)?
     private var idleCallback: (@Sendable () -> Void)?
+    private var outputCallback: (@Sendable (_ sessionID: String, _ output: Output) -> Void)?
+    /// `--include-partial-messages` 的流：正在输出的是哪条 API 消息（`message_start` 报的 id）。
+    private var streamingMessageID: String?
+    /// 有增量、还没等到整段的那一块文字，见 `Output.delta`。
+    private var streamingItem: String?
+
+    /// 主会话的输出（子代理的不算）。
+    public enum Output: Equatable, Sendable {
+        /// 一段文字的增量，`item` 是 `<API 消息 id>#<内容块序号>`。只有带了 `--include-partial-messages` 才有。
+        case delta(item: String, text: String)
+        /// 一段文字完成。`messageID` 是这一行的 `uuid`，和写进 transcript 的那一行相同；`item` 对应前面的增量，
+        /// 没有增量时就是 `messageID`。
+        case message(item: String, messageID: String, text: String)
+        /// 有动静但没有文字：调用工具、工具返回。
+        case activity
+    }
 
     /// `idleGrace`：后台任务在空闲时清空后，等多久没有新的一轮才报 `onIdle`（测试里调短）。
     public init(handle: FileHandle, idleGrace: TimeInterval = 3) {
@@ -91,6 +107,12 @@ public final class StreamJSONReader: @unchecked Sendable {
     public var onIdle: (@Sendable () -> Void)? {
         get { lock.withLock { idleCallback } }
         set { lock.withLock { idleCallback = newValue } }
+    }
+
+    /// 主会话的逐字输出与动静，按到达顺序在读管道的线程上同步调用：别在里面做慢的事。必须在 `start()` 之前设好。
+    public var onOutput: (@Sendable (_ sessionID: String, _ output: Output) -> Void)? {
+        get { lock.withLock { outputCallback } }
+        set { lock.withLock { outputCallback = newValue } }
     }
 
     public func start() {
@@ -132,6 +154,7 @@ public final class StreamJSONReader: @unchecked Sendable {
         var newSessionID: String?
         var sessionIDCallback: (@Sendable (String) -> Void)?
         var controls: [(line: Data, sessionID: String?)] = []
+        var outputs: [(sessionID: String, output: Output)] = []
         // 这一块里有让「安静」成立的那一行（idle，或旧版本的 result）：条件满足就立刻报，不用宽限。
         var settledHere = false
 
@@ -146,6 +169,7 @@ public final class StreamJSONReader: @unchecked Sendable {
         for line in lines {
             guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
             generation += 1
+            if let sessionID, let output = output(from: object) { outputs.append((sessionID, output)) }
             switch object["type"] as? String {
             case "system":
                 switch object["subtype"] as? String {
@@ -192,6 +216,7 @@ public final class StreamJSONReader: @unchecked Sendable {
             }
         }
         let controlCallback = controls.isEmpty ? nil : self.controlCallback
+        let outputCallback = outputs.isEmpty ? nil : self.outputCallback
         var idleCallback: (@Sendable () -> Void)?
         if isQuiet {
             if settledHere {
@@ -205,8 +230,44 @@ public final class StreamJSONReader: @unchecked Sendable {
 
         // 回调都在锁外：调用方可能回头读属性。顺序与行序一致：先有 id，再有审批，最后收尾。
         if let newSessionID { sessionIDCallback?(newSessionID) }
+        for (id, output) in outputs { outputCallback?(id, output) }
         for control in controls { controlCallback?(control.line, control.sessionID) }
         idleCallback?()
+    }
+
+    /// 持锁调用。这一行里主会话的输出；子代理的行带 `parent_tool_use_id`，不是这个会话说的话。
+    private func output(from object: [String: Any]) -> Output? {
+        guard !(object["parent_tool_use_id"] is String) else { return nil }
+        switch object["type"] as? String {
+        case "stream_event":
+            guard let event = object["event"] as? [String: Any] else { return nil }
+            switch event["type"] as? String {
+            case "message_start":
+                streamingMessageID = (event["message"] as? [String: Any])?["id"] as? String
+                streamingItem = nil
+                return nil
+            case "content_block_delta":
+                // 思考（`thinking_delta`）与工具入参（`input_json_delta`）不显示。
+                guard let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
+                      let text = delta["text"] as? String, !text.isEmpty else { return nil }
+                let item = "\(streamingMessageID ?? "")#\(event["index"] as? Int ?? 0)"
+                streamingItem = item
+                return .delta(item: item, text: text)
+            default:
+                return nil
+            }
+        case "assistant":
+            guard let text = Self.text(in: object), !text.isEmpty, let uuid = object["uuid"] as? String else {
+                return .activity
+            }
+            // 每个内容块写一行，这一行在最后一个增量之后、`content_block_stop` 之前到。
+            defer { streamingItem = nil }
+            return .message(item: streamingItem ?? uuid, messageID: uuid, text: text)
+        case "user":
+            return .activity
+        default:
+            return nil
+        }
     }
 
     /// 持锁调用。还没报过，见过 `result`，claude 不在跑（报状态的看 idle，旧版本看最后一行 `result` 之后没有新活动），也没有后台任务。

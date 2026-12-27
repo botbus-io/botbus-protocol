@@ -1,0 +1,40 @@
+{
+  "agents": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "online": true,
+      "lastSeenAt": "2026-12-26T08:30:00Z",
+      "sealed": "Aekmh4kP6vzlHzk7cKjMfww57UFoGNo0wnqkBNEoEUjKF_mzGTLkqcFCVPeX_fo5zzwfCw_BbHobDqs3JVnHYKnMBDgQTVc1L2R1SnimOHjqVycrAYnXLic_BvHflBOe8KHEO_M3p47g2NuOKpFTaeDnNmIEWA57qPHTZIAmnlNSCrYx5XnWOE6eT-32ItvXbCgbXoSneB-hQ7MOo6oNdDRwhoOzymcNB_1aZaEin6ktvhr-z_6kA9Vd9EPhzk5x6rmv6olfVENXq_DB5G0MHNmJd85plejxxkCOklyrRq9v2FJXMZwApefc098-a8VWJillI6OQIF7QFTy5wC_T2QXre9vMfkEBhiDinVLsgnrcIeNhptzr6vNrbbW2lAEzYwQDmhlFo9XEeqPh4_tcSa8pDn4iXqVMx-PcWtdZ5seW2wC5Ex7kx9DGz8R5zsahrAoBXWWk7Ilq6y2qz5o27Y9lPr7AHaNyIlZ6niN2yppR5GAJLTBmnYsb5aYhMJsBy95bQQMmKjT0NHvb2cPao135wWiWxj_lPxAYmnk9wnma1lA2psCjTaJN88kSPG4E231Rwv7qmYvS69EP6ZoCBelKWSU2gYykU0zCyB6S7ePf3j0cSfeqz8M1G7vKfoZAj88aZoyg00IiTEW0gXPYjMlBp0tm10WJ8jiDfDFJoOexp8UqOZGB8FGu3bvRUgRXsojgNFTs1yiDTFvbtrd6vviNx8vN49A4lp8qB8tGGIxK1Wr9P17fV0C7rN7WnVmaDt0c6Q"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "sealed": "AWOSsLG944HpfEdJ6n0205j3-HXPYEickvsrN112fdsLuJaZY-DryRyaAANM3CElonMdza4JMm9VQqPArWUp64sT0wNHpBrUa811Lo4g-SnNtaTzvzM7Rk76MFZAnMIKkOUxD-NOSVwGdSq_RoITT6TFEkd9QSEAfuwe9FsuDCHDH23mo7OO1Q4gwHvX70IvFWiGmYBkT3rK2opasiUw1TqunxvQp9xDI3lOYQQspdiRGplSdRjiH2tfzgLuyhEk523xJZYJMbw6L5R7t_c6OLnz2peRUIJsYMqOR-kMwpjByzxytwMl34cgTlZFr3kv3WmB7jbj6URqq7H5h_rWZtojIloHqhT-APb--lkpnpqsuEKxujCklSV4_VwIu-1KmMHqeHrGA0T4ZHVAEsfOi3bKEMQsvhuV-DaW6xpcHl-Oxky7yv_v-KYA5n34bdRYSLi_gigcyrG48YMzHl-_Kn2zwXEU9RUDJwUyKTpgYLpikqjvangD0d9rvJ-fKsb2mha9IlY753Oro5zPWat5rcRCMz_BzHGqnI6aHaAVBb0RVnte7Cw3NmacCoL9oeIfdAsbilMRotlYI24P3UgYAoCguquIrdtD3dyeFYwdl5oXOpfKRVFDPFaz-7Tdecsd6loROTkutcmn0sbfOwrrq0Db-_Wt94o3vR_oKOwx3NUbaY2Q7OwyCtT5GOzT-O2CV7Fxx5TyNRlCPkDUVM1YuW7sl3gRXEDWtUfhMqLe8ypYY8Qabt5wAyHngUr1ErKCV2W58KuwB48TxN8"
+    },
+    {
+      "id": "codex:01a0b000-0000-7000-8000-000000000312",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "sealed": "ATuk9vZYM2ZHujKNBxzCdJ59li-SH9n_1ceIx0xGFnt_RfkxfFKtvlB4JkCoSEjv7ynr2dNIDD3cKza26beWsiyBLn70MC4fNxlUdPSXqwJDR5pQACGvjHUHyMbjuAMaZMn4VSWPFa6W0nWuRmbKV2o7o2UvMg01Z2yQ9aGvmojawpOhJimDpEfKAVKwN3FPgh-JEun772vBjpcJB9bugv0C-B-hP7DbgbXqM3CJvMrh6HPHPP2DSERnPAFYkmUsFo9mdWjLxBKCV-GxolmXBYW0hsIWj21aTVnTfxX_STieI5hS81RBsKtXKoFOedPt_QonGEZtecvEBX14MrSDbGrL2IQCi-pKrivOUFQUJRWX_qitgZlT9V3POhhdQc1VMw4AQ8iRw3mxwFwf__HrK2L5dj_tIxLAL0W2UQZjRDRygF_ApUbV2xB5IBabfCambbWVZ1Jki4ymjADTRBB3DxlgdwEWwY8kPtlE14Hh9t3bEQWFzlCaxCBW2XXSF3ceLZDPJcTiRX0LlQThRsYrXmIpeDPWTkKoqOHr-sTsLGvqTOHcfHkz00Wyied4ex7Kof6uaNTMul5u1TDABS3HX1aprdnmysIJ-fMtUtB_qM0-5OAhzD9FZw-_04az_ehtymSBo-_lLPaO_g72sMyBLM3Fxsqee_h17ofVMvpSdHim8AiyoPc4dFcWjq452wTEwjg_JoBADLfK_bVg7v4kjgOmcq9V6wVTfFx5LrlZp-4AKrbR-kiepkM_ttoZAOonEIS7PCYyQHcJ9HklJhBMZnb93MXR_hHBpwOvgXLF"
+    },
+    {
+      "id": "claude:7d9a3e4c-5f6b-4c7d-8e8f-9a0b1c2d3e4f",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "sealed": "AWZ4njXpXyOVwUo5W21JcNNAK63_RZ0kon7bXHSSxgWWPlenF6kS5w8RoFbDclxcynF8Llol1POKuHZRy7N__v1obKytb2a2gDa86Ns_CW9n3AQzO5arTJApE8WVtRjI-GDC9bIDf-QeFKg3EIUwTkpSaQ1AfktbiO_o3gkOjySkaE5huWC51yinFwW12KXb6LOylAzEETtgyL64RJqIBc83EdqsSe70xEj97HCRWnrmWV9PTESvl4xfdBbROWZV4BcIVF2vHZRuPK4sNpZfovxWgQr6SWbZqBVNnAXUXeNJNRQPbXjy3V6eTX4Q1hGFkYIOQtHjPXW06H2aoaW3FmxmWw2RKLhDwfjjCx_hT7gWIJ7zm-Ywnb6702uXVRnyinUhetihmYXA-eWatjEcg5-TKZms5ydJe7k3_mCsw2BqN2wNbxur5GkP6PqLUd4NNwwt48W1z-D1H_RdKEGTZCn5MjPPTSomPmJBMl9sOk1KhBgoaDugHYfD00re"
+    }
+  ],
+  "projects": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "sealed": "AUy9XH8cn7ZPQIC6hc92YIBT1Ns4cRsRZ9jQshmI-Xhh7BBJNDa_DbTxp7mnD06TJNvZokwm7Ml45XDathCaJneIb8zkOdSfWuaFOBqZnWYRyYbCEszpGR9XBwwAE3MwskSK3pGRmSO-uVSS-YOw1F8YUuX3uTfP8IfYLfDhRrR-Ie-2K58ahWY2iN3dIlInROcKXHFEpe4KrgIt9m9LroprOL0jOmBOaOnV10M-kIm6KrKIYOmL-im4T-Fj-m1vRtBvP3dx8oJ6zNRVxFB_D04b3X3cNvrkX3ZXNqFVe7rmQLiWfE__S_rduM7hiUMdcupKYypOGrcGzt-maFOn3jAoWzQOJitilySS1MsFwGa1X-iCz5IDMA9S7EMMgHykExiAtJUqii0CQ8jVUOogbUXlN4mECfOo5Msc_pdgmmTuBhOrt-i7VNv7NiQjSg"
+    }
+  ],
+  "recentResults": [],
+  "recentMessages": [],
+  "seq": 12,
+  "generatedAt": "2026-12-26T08:30:00Z"
+}

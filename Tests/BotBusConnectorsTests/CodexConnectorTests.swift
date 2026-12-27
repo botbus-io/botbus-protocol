@@ -25,6 +25,11 @@ final class CodexAutoResponder: @unchecked Sendable {
         lock.withLock { handlers[method] = handler }
     }
 
+    /// 从此不回这个请求。
+    func off(_ method: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: method) }
+    }
+
     /// 四条命令用得到的全部请求。thread id 与 turn id 递增，测试可预测。
     func installDefaults(threadId: String = "thread-1") {
         let turns = Locked(0)
@@ -96,21 +101,27 @@ final class CodexConnectorTests: XCTestCase {
 
     private func makeRig(installDefaults: Bool = true, tools: AgentToolsConfiguration? = nil,
                          registry: TaskContextRegistry = TaskContextRegistry(),
-                         sharedDesktop: Bool = false,
                          streamInterval: TimeInterval = 0.05,
+                         progress: TurnProgressHub? = nil,
+                         requestTimeout: TimeInterval? = nil,
                          now: @escaping @Sendable () -> Date = { Date() }) async -> Rig {
         let launcher = FakeCodexLauncher()
         let sleeper = FakeSleeper()
+        let real: CodexSleeper = { try? await Task.sleep(for: .seconds($0)) }
         let server = CodexAppServer(launcher: launcher,
                                     configuration: CodexAppServer.Configuration(clientName: "BotBusTest",
-                                                                                clientVersion: "0.0.0"),
-                                    sleeper: sleeper.sleep)
+                                                                                clientVersion: "0.0.0",
+                                                                                requestTimeout: requestTimeout
+                                                                                    ?? CodexAppServer.defaultRequestTimeout),
+                                    // 给了时限的用例要它真的走完；别的用假的，永远不到点。
+                                    sleeper: requestTimeout == nil ? sleeper.sleep : real)
         let store = TaskStore(identity: AgentIdentity(agentId: Self.agentId, name: "本机", appVersion: "1.0"), now: now)
         let statuses = Locked<[CodexConnector.Status]>([])
         let connector = CodexConnector(server: server, store: store, now: now,
                                        statusObserver: { status in statuses.withLock { $0.append(status) } },
                                        tools: { tools }, registry: registry,
-                                       sharedDesktop: sharedDesktop, streamInterval: streamInterval)
+                                       streamInterval: streamInterval,
+                                       progress: progress)
         await connector.start()
 
         var found: FakeCodexProcess?
@@ -130,247 +141,6 @@ final class CodexConnectorTests: XCTestCase {
     private func teardown(_ rig: Rig) async {
         rig.responder.stop()
         await rig.connector.stop()
-    }
-
-    func testSharedDesktopLoadedThreadStartsTurnWithoutResume() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("thread/loaded/list") { _ in ["data": ["desk-1"]] }
-        let outcome = try await rig.connector.followUp(taskId: "codex:desk-1", prompt: "继续")
-        XCTAssertEqual(outcome.taskId, "codex:desk-1")
-        XCTAssertEqual(rig.process.requests(method: "thread/loaded/list").count, 1)
-        XCTAssertEqual(rig.process.requests(method: "thread/resume").count, 0)
-        XCTAssertEqual(rig.process.requests(method: "turn/start").count, 1)
-        await teardown(rig)
-    }
-
-    func testSharedDesktopPublishesDesktopTurnAndLeavesDesktopToolsAlone() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "desktop-task", "turn": ["id": "desktop-turn"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == "desktop-turn" }
-        let record = try await requireTask(rig, "codex:desktop-task")
-        XCTAssertTrue(record.controllable)
-        rig.process.deliver(object: ["id": 81, "method": "item/tool/call",
-                                     "params": ["threadId": "desktop-task", "turnId": "desktop-turn"]])
-        await assertEventually { await rig.server.pendingServerRequests().count == 1 }
-        XCTAssertNil(reply(rig, id: 81), "桌面工具调用必须留给桌面处理")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopSubagentDoesNotReappearOrNotifyAfterObserverReconcile() async throws {
-        let clock = Locked(Date(timeIntervalSince1970: 1_791_489_286))
-        let rig = await makeRig(sharedDesktop: true, now: { clock.current })
-        let events = Locked<[Event]>([])
-        let stream = await rig.store.events()
-        let collector = Task { for await event in stream { events.withLock { $0.append(event) } } }
-        defer { collector.cancel() }
-
-        rig.process.deliver(object: ["method": "thread/started", "params": ["thread": [
-            "id": "child", "cwd": "/tmp/desktop", "source": ["subAgent": ["thread_spawn": [
-                "parent_thread_id": "parent", "depth": 1,
-            ]]],
-        ]]])
-        rig.process.deliver(object: ["method": "turn/started", "params": [
-            "threadId": "child", "turn": ["id": "child-turn"],
-        ]])
-        let finalItem: [String: Any] = ["id": "child-answer", "type": "agentMessage",
-                                       "text": "内部审查完成", "phase": "final_answer"]
-        rig.process.deliver(object: ["method": "item/completed", "params": [
-            "threadId": "child", "turnId": "child-turn", "item": finalItem,
-        ]])
-        rig.process.deliver(object: ["method": "turn/completed", "params": [
-            "threadId": "child", "turn": ["id": "child-turn", "status": "completed"],
-        ]])
-        rig.process.deliver(object: ["method": "turn/started", "params": [
-            "threadId": "parent", "turn": ["id": "parent-turn"],
-        ]])
-        await assertEventually { await self.task(rig, "codex:parent")?.status == .running }
-
-        // 数据库观察者不列子代理。交接宽限过后再收到迟到条目，不能重新建任务、重复发完成通知。
-        clock.withLock { $0 = $0.addingTimeInterval(TaskStore.liveHandoffGrace + 1) }
-        _ = await rig.store.reconcile(source: .codex, tasks: [], projects: [])
-        rig.process.deliver(object: ["method": "item/completed", "params": [
-            "threadId": "child", "turnId": "child-turn", "item": finalItem,
-        ]])
-        rig.process.deliver(object: ["method": "item/completed", "params": [
-            "threadId": "parent", "turnId": "parent-turn", "item": [
-                "id": "parent-answer", "type": "agentMessage", "text": "主任务仍在执行", "phase": "final_answer",
-            ],
-        ]])
-        await assertEventually {
-            events.current.contains { $0.task?.id == "codex:parent" && $0.task?.lastMessage == "主任务仍在执行" }
-        }
-        let child = await task(rig, "codex:child")
-        let tracked = await rig.connector.liveThreadIds()
-        XCTAssertNil(child, "内部子代理不应成为手机任务")
-        XCTAssertFalse(tracked.contains("child"))
-        XCTAssertEqual(events.current.filter { $0.notify?.taskId == "codex:child" }.count, 0,
-                       "包括迟到条目在内，子代理都不推通知")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopSubagentMetadataIsCheckedWhenAttachingMidTurn() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("thread/read") { params in
-            let id = params["threadId"] as? String ?? ""
-            return ["thread": ["id": id, "cwd": "/tmp/desktop",
-                                "source": id == "child" ? ["subAgent": "review"] as Any : "vscode"]]
-        }
-        rig.process.deliver(object: ["method": "turn/started", "params": [
-            "threadId": "child", "turn": ["id": "child-turn"],
-        ]])
-        rig.process.deliver(object: ["method": "turn/completed", "params": [
-            "threadId": "child", "turn": ["id": "child-turn", "status": "completed"],
-        ]])
-        rig.process.deliver(object: ["method": "turn/started", "params": [
-            "threadId": "parent", "turn": ["id": "parent-turn"],
-        ]])
-        await assertEventually { await self.task(rig, "codex:parent")?.status == .running }
-        let child = await task(rig, "codex:child")
-        XCTAssertNil(child, "重连时没有 thread/started，也必须按 thread/read 的来源过滤子代理")
-        XCTAssertEqual(rig.process.requests(method: "thread/read").filter {
-            ($0["params"] as? [String: Any])?["threadId"] as? String == "child"
-        }.count, 1, "后续事件复用过滤结果")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopSubagentApprovalStaysWithDesktop() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("thread/read") { params in
-            let id = params["threadId"] as? String ?? ""
-            return ["thread": ["id": id, "cwd": "/tmp/desktop",
-                                "source": id == "child" ? ["subAgent": "review"] as Any : "vscode"]]
-        }
-        rig.process.deliver(object: ["id": 81, "method": "item/commandExecution/requestApproval", "params": [
-            "threadId": "child", "turnId": "child-turn", "command": "pwd",
-        ]])
-        rig.process.deliver(object: ["method": "turn/started", "params": [
-            "threadId": "parent", "turn": ["id": "parent-turn"],
-        ]])
-        await assertEventually { await self.task(rig, "codex:parent")?.status == .running }
-        let child = await task(rig, "codex:child")
-        XCTAssertNil(child, "重连补回的子代理审批也不能创建手机任务")
-        XCTAssertNil(reply(rig, id: 81), "过滤子代理不应替桌面回答审批")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopResolvedApprovalDoesNotNotifyAfterMetadataRead() async throws {
-        let rig = await makeRig(installDefaults: false, sharedDesktop: true)
-        let events = Locked<[Event]>([])
-        let stream = await rig.store.events()
-        let collector = Task { for await event in stream { events.withLock { $0.append(event) } } }
-        defer { collector.cancel() }
-
-        rig.process.deliver(object: ["id": 81, "method": "item/commandExecution/requestApproval", "params": [
-            "threadId": "parent", "turnId": "parent-turn", "command": "pwd",
-        ]])
-        await assertEventually { !rig.process.requests(method: "thread/read").isEmpty }
-        let read = try XCTUnwrap(rig.process.requests(method: "thread/read").first)
-        // 取来源期间电脑已答完：不能在元数据应答之后再补发一条过期的审批通知。
-        rig.process.deliver(object: ["method": "serverRequest/resolved", "params": [
-            "threadId": "parent", "requestId": 81,
-        ]])
-        await assertEventually { await rig.server.pendingServerRequest(key: "#81") == nil }
-        rig.process.deliver(object: ["id": try XCTUnwrap(read["id"]), "result": ["thread": [
-            "id": "parent", "cwd": "/tmp/desktop", "source": "vscode",
-        ]]])
-        rig.process.deliver(object: ["method": "thread/started", "params": ["thread": [
-            "id": "barrier", "cwd": "/tmp/desktop", "source": "vscode",
-        ]]])
-        await assertEventually { events.current.contains { $0.task?.id == "codex:barrier" } }
-        XCTAssertFalse(events.current.contains { $0.notify?.requestId == "#81" }, "已经答完的请求不再发通知")
-        XCTAssertNil(reply(rig, id: 81), "不重复回答桌面已经处理的请求")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopUsesThreadStartedMetadataBeforeObserverIndexesTask() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.process.deliver(object: ["method": "thread/started",
-                                     "params": ["thread": ["id": "new-desktop-task",
-                                                           "cwd": "/tmp/my-project",
-                                                           "preview": "桌面新会话",
-                                                           "model": "gpt-6-sol",
-                                                           "reasoningEffort": "high"]]])
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "new-desktop-task", "turn": ["id": "turn"]]])
-        await assertEventually { await self.task(rig, "codex:new-desktop-task")?.status == .running }
-        let record = try await requireTask(rig, "codex:new-desktop-task")
-        XCTAssertEqual(record.projectPath, "/tmp/my-project")
-        XCTAssertEqual(record.title, "桌面新会话")
-        XCTAssertEqual(record.model, "gpt-6-sol")
-        XCTAssertEqual(record.effort, "high")
-        XCTAssertEqual(rig.process.requests(method: "thread/read").count, 1, "新一轮开始时刷新桌面模型")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopReadsMetadataWhenAttachingMidTurn() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("thread/read") { params in
-            ["thread": ["id": params["threadId"] as? String ?? "",
-                        "cwd": "/tmp/desktop", "preview": "桌面上开的那个线程",
-                        "model": "gpt-6-astra", "reasoningEffort": "xhigh"]]
-        }
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "existing-desktop-task", "turn": ["id": "turn"]]])
-        await assertEventually { await self.task(rig, "codex:existing-desktop-task")?.projectPath == "/tmp/desktop" }
-        let record = try await requireTask(rig, "codex:existing-desktop-task")
-        XCTAssertEqual(record.title, "桌面上开的那个线程")
-        XCTAssertEqual(record.model, "gpt-6-astra")
-        XCTAssertEqual(record.effort, "xhigh")
-        XCTAssertEqual(rig.process.requests(method: "thread/read").count, 2, "接入与新一轮各读一次")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopRefreshesModelWhenDesktopChangesItBetweenTurns() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        let current = Locked((model: "gpt-6-sol", effort: "high"))
-        rig.responder.on("thread/read") { params in
-            let model = current.current
-            return ["thread": ["id": params["threadId"] as? String ?? "",
-                               "cwd": "/tmp/desktop", "model": model.model,
-                               "reasoningEffort": model.effort]]
-        }
-        rig.process.deliver(object: ["method": "thread/started",
-                                     "params": ["thread": ["id": "switching-desktop-task", "cwd": "/tmp/desktop",
-                                                           "model": "gpt-6-sol", "reasoningEffort": "high"]]])
-        await assertEventually { await self.task(rig, "codex:switching-desktop-task")?.model == "gpt-6-sol" }
-
-        current.withLock { $0 = (model: "gpt-6-astra", effort: "xhigh") }
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "switching-desktop-task", "turn": ["id": "next-turn"]]])
-        await assertEventually { await self.task(rig, "codex:switching-desktop-task")?.model == "gpt-6-astra" }
-        let record = try await requireTask(rig, "codex:switching-desktop-task")
-        XCTAssertEqual(record.effort, "xhigh")
-        await teardown(rig)
-    }
-
-    func testSharedDesktopFollowUpSteersActiveDesktopTurn() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("turn/steer") { _ in [:] }
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "desktop-task", "turn": ["id": "desktop-turn"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == "desktop-turn" }
-        _ = try await rig.connector.followUp(taskId: "codex:desktop-task", prompt: "补充说明")
-        XCTAssertEqual(params(rig, method: "turn/steer")?["expectedTurnId"] as? String, "desktop-turn")
-        XCTAssertEqual(rig.process.requests(method: "turn/start").count, 0)
-        XCTAssertEqual(rig.process.requests(method: "thread/resume").count, 0)
-        await teardown(rig)
-    }
-
-    func testSharedDesktopResolutionClearsPhoneApproval() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "desktop-task", "turn": ["id": "desktop-turn"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == "desktop-turn" }
-        rig.process.deliver(object: ["id": 82, "method": "item/commandExecution/requestApproval",
-                                     "params": ["threadId": "desktop-task", "turnId": "desktop-turn", "command": "pwd"]])
-        await assertEventually { await self.task(rig, "codex:desktop-task")?.pendingRequest != nil }
-        rig.process.deliver(object: ["method": "serverRequest/resolved",
-                                     "params": ["threadId": "desktop-task", "requestId": 82]])
-        await assertEventually { await self.task(rig, "codex:desktop-task")?.pendingRequest == nil }
-        let pending = await rig.server.pendingServerRequest(key: "#82")
-        XCTAssertNil(pending)
-        await teardown(rig)
     }
 
     /// 写出去的请求里某个方法的 params。
@@ -487,6 +257,25 @@ final class CodexConnectorTests: XCTestCase {
         await teardown(rig)
     }
 
+    func testSkillsAreListedForTheDirectory() async throws {
+        let rig = await makeRig()
+        let asked = Locked<[String]>([])
+        rig.responder.on("skills/list") { params in
+            asked.withLock { $0 = params["cwds"] as? [String] ?? [] }
+            return ["data": [["cwd": "/w/app", "errors": [], "skills": [
+                ["name": "review", "description": "长说明", "enabled": true, "path": "/s/review", "scope": "user",
+                 "interface": ["shortDescription": "看改动"]],
+                ["name": "off", "description": "", "enabled": false, "path": "/s/off", "scope": "user"],
+                ["name": "docs", "description": "写文档", "enabled": true, "path": "/s/docs", "scope": "repo"],
+            ]]]]
+        }
+        let commands = await rig.connector.commands(workingDirectory: "/w/app")
+        XCTAssertEqual(asked.current, ["/w/app"])
+        XCTAssertEqual(commands, [AgentCommand(name: "review", summary: "看改动", insertion: "$review"),
+                                  AgentCommand(name: "docs", summary: "写文档", insertion: "$docs")])
+        await teardown(rig)
+    }
+
     func testFollowUpSwitchesModelThroughTurnStartAndReportsIt() async throws {
         let rig = await makeRig()
         rig.responder.on("model/list") { _ in Self.modelList }
@@ -547,29 +336,163 @@ final class CodexConnectorTests: XCTestCase {
         await teardown(rig)
     }
 
-    func testInterruptCallsTurnInterrupt() async throws {
+    private func finishTurn(_ rig: Rig, _ status: String = "interrupted") {
+        rig.process.deliver(object: ["method": "turn/completed",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1", "status": status]]])
+    }
+
+    func testInterruptIsOnlyDoneWhenTheTurnEnds() async throws {
         let rig = await makeRig()
         _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑个长任务")
-
-        // 还不知道轮次 id 时不能瞎发：明确失败，别让 app-server 报 -32600。
-        do {
-            _ = try await rig.connector.interrupt(taskId: "codex:thread-1")
-            XCTFail("没有正在进行的轮次时 interrupt 应该失败")
-        } catch {
-            XCTAssertTrue("\(error)".contains("轮次"), "错误里要说清是为什么：\(error)")
-        }
-
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
-        // 等轮次 id 真的记上：任务状态本来就已经是 running，拿它当条件等于没等。
-        await assertEventually { await rig.connector.currentTurnId(threadId: "thread-1") == "turn-1" }
-
+        // `turn/started` 还没到，`turn/start` 的应答里已经有 id：这时也停得了。
         let outcome = try await rig.connector.interrupt(taskId: "codex:thread-1")
         XCTAssertEqual(outcome.taskId, "codex:thread-1")
         XCTAssertTrue(outcome.retainsLiveOwnership, "中断只是发出去了，轮次要等 turn/completed 才算结束")
         let interrupt = try XCTUnwrap(params(rig, method: "turn/interrupt"))
         XCTAssertEqual(interrupt["threadId"] as? String, "thread-1")
         XCTAssertEqual(interrupt["turnId"] as? String, "turn-1")
+        var stopped = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .zero)
+        XCTAssertFalse(stopped)
+
+        finishTurn(rig)
+        stopped = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .seconds(5))
+        XCTAssertTrue(stopped)
+        await assertEventually { await self.task(rig)?.status == .interrupted }
+        _ = try await rig.connector.interrupt(taskId: "codex:thread-1")
+        XCTAssertEqual(rig.process.requests(method: "turn/interrupt").count, 1, "已经停了，重试不再发")
+        await teardown(rig)
+    }
+
+    /// 应答里没有轮次 id 的版本：先记下要停，`turn/started` 一到就中断；这期间的审批不放行。
+    func testInterruptBeforeTheTurnIdIsKnown() async throws {
+        let rig = await makeRig()
+        rig.responder.on("turn/start") { _ in [:] }
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑个长任务")
+        _ = try await rig.connector.interrupt(taskId: "codex:thread-1")
+        XCTAssertTrue(rig.process.requests(method: "turn/interrupt").isEmpty)
+        deliverCommand(rig, id: 81)
+        await assertEventually { self.reply(rig, id: 81) != nil }
+        XCTAssertEqual((reply(rig, id: 81)?["result"] as? [String: Any])?["decision"] as? String, "decline")
+        rig.process.deliver(object: ["method": "turn/started",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
+        await assertEventually { rig.process.requests(method: "turn/interrupt").count == 1 }
+        await teardown(rig)
+    }
+
+    /// `.all` 的一轮从不询问：收紧之后（nil = 回到项目的每次询问）没有东西来问，只能停下它。
+    func testTighteningStopsATurnThatWouldNeverAsk() async throws {
+        for (mode, stops) in [(ApprovalMode.ask, true), (.edits, true), (.all, false), (nil, true)] as [(ApprovalMode?, Bool)] {
+            let rig = await makeRig()
+            let dispatcher = CommandDispatcher(store: rig.store, connectors: [rig.connector], readers: [])
+            let startCommand = Command(createdAt: ProtocolJSON.timestamp(Date()), agentId: Self.agentId, kind: .startTask,
+                                       startTask: .init(source: .codex, projectPath: "/tmp", prompt: "做"))
+            let result = await dispatcher.handleLocal(startCommand, profile: SessionProfile(approvalMode: .all))
+            XCTAssertTrue(result.ok, "\(result)")
+            await rig.store.setSessionApproval(mode, taskId: "codex:thread-1")
+            if stops {
+                await assertEventually { rig.process.requests(method: "turn/interrupt").count == 1 }
+                XCTAssertEqual(params(rig, method: "turn/interrupt")?["turnId"] as? String, "turn-1")
+                // 停下之前它再来问什么都不放。
+                deliverCommand(rig, id: 91)
+                await assertEventually { self.reply(rig, id: 91) != nil }
+                XCTAssertEqual((reply(rig, id: 91)?["result"] as? [String: Any])?["decision"] as? String, "decline")
+                finishTurn(rig)
+                _ = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .seconds(5))
+                // 下一轮带着审批参数起，再改也不用停。
+                _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "继续")
+                XCTAssertEqual(params(rig, method: "turn/start", at: 1)?["approvalPolicy"] as? String, "untrusted")
+                await rig.store.setSessionApproval(mode == .ask ? .edits : .ask, taskId: "codex:thread-1")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(rig.process.requests(method: "turn/interrupt").count, stops ? 1 : 0)
+            await teardown(rig)
+        }
+    }
+
+    /// 起这一轮的请求还没应答时收紧：id 一到就停。
+    func testTighteningBeforeTheTurnIdIsKnown() async throws {
+        let rig = await makeRig()
+        rig.responder.off("turn/start")
+        await rig.store.setSessionApproval(.all, taskId: "codex:old")
+        let turn = Task { try await rig.connector.followUp(taskId: "codex:old", prompt: "继续") }
+        await assertEventually { !rig.process.requests(method: "turn/start").isEmpty }
+        await rig.store.setSessionApproval(.ask, taskId: "codex:old")
+        await rig.connector.approvalModeChanged()
+        XCTAssertTrue(rig.process.requests(method: "turn/interrupt").isEmpty)
+        rig.process.deliver(object: ["method": "turn/started", "params": ["threadId": "old", "turn": ["id": "turn-7"]]])
+        await assertEventually { rig.process.requests(method: "turn/interrupt").count == 1 }
+        rig.responder.on("turn/start") { _ in ["turn": ["id": "turn-7"]] }
+        _ = try await turn.value
+        await teardown(rig)
+    }
+
+    /// 轮次没了、任务状态却没变：等「停稳」的人要被叫醒，不能靠状态变化碰巧带上。
+    func testEveryWayATurnEndsWakesWhoeverIsWaiting() async throws {
+        for ending in ["exit", "completed", "rejected"] {
+            let rig = await makeRig()
+            _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做")
+            if ending == "rejected" {
+                finishTurn(rig)
+                _ = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .seconds(5))
+                await assertEventually { await self.task(rig)?.status == .interrupted }
+                try await Task.sleep(for: .milliseconds(50))
+                rig.responder.off("turn/start")
+            }
+            let signal = await StopSignal(rig.store) { [connector = rig.connector] in
+                await connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .zero)
+            }
+            switch ending {
+            case "exit": rig.process.closeStdout()
+            // 认不得的结局不改状态。
+            case "completed": finishTurn(rig, "somethingNew")
+            default:
+                let turn = Task { try? await rig.connector.followUp(taskId: "codex:thread-1", prompt: "继续") }
+                await assertEventually { rig.process.requests(method: "turn/start").count == 2 }
+                let id = try XCTUnwrap(rig.process.requests(method: "turn/start").last?["id"])
+                await signal.forget()
+                rig.process.deliver(object: ["id": id, "error": ["code": -32600, "message": "不行"]])
+                _ = await turn.value
+            }
+            let woken = await signal.arrived()
+            XCTAssertTrue(woken, ending)
+            await teardown(rig)
+        }
+    }
+
+    /// `turn/start` 没应答：不能当没开始过。停不稳就说清楚，之后真跑起来也立刻中断。
+    func testUnansweredTurnStartIsStoppedBeforeFailing() async throws {
+        let rig = await makeRig(requestTimeout: 0.3)
+        await rig.connector.setStopLimit(0.3)
+        rig.responder.off("turn/start")
+        rig.responder.off("thread/read")
+        do {
+            _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "发布")
+            XCTFail("应该失败")
+        } catch {
+            let failure = try XCTUnwrap(error as? ConnectorError, "\(error)")
+            XCTAssertTrue(failure.mayStillBeRunning)
+            XCTAssertEqual(failure.runningTaskId, "codex:thread-1")
+        }
+        var stopped = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .zero)
+        XCTAssertFalse(stopped, "没确认就不能说停了")
+        rig.process.deliver(object: ["method": "turn/started",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
+        await assertEventually { rig.process.requests(method: "turn/interrupt").count == 1 }
+        finishTurn(rig)
+        stopped = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .seconds(5))
+        XCTAssertTrue(stopped)
+
+        // 问得到、线程闲着：就是没跑起来，照普通的超时报。
+        rig.responder.on("thread/read") { _ in ["thread": ["id": "thread-1", "status": ["type": "idle"]]] }
+        do {
+            _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "再来")
+            XCTFail("应该失败")
+        } catch {
+            XCTAssertNil(error as? ConnectorError)
+        }
+        stopped = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .zero)
+        XCTAssertTrue(stopped)
         await teardown(rig)
     }
 
@@ -975,6 +898,30 @@ final class CodexConnectorTests: XCTestCase {
         await teardown(rig)
     }
 
+    /// 桌面对话页要逐字、要全文：不受任务上那份 500 字与节流的限制。
+    func testLiveOutputIsCompleteAndNotThrottled() async throws {
+        let hub = TurnProgressHub()
+        let rig = await makeRig(streamInterval: 60, progress: hub)
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑一下")
+        rig.process.deliver(object: ["method": "turn/started",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
+        let piece = String(repeating: "字", count: 400)
+        for _ in 0..<3 {
+            rig.process.deliver(object: ["method": "item/agentMessage/delta",
+                                         "params": ["threadId": "thread-1", "itemId": "m1", "delta": piece]])
+        }
+        await assertEventually { hub.progress(of: "codex:thread-1").items.first?.text.count == 1200 }
+        rig.process.deliver(object: ["method": "item/completed",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1",
+                                                "item": ["id": "m1", "type": "agentMessage", "text": "完整的话"]]])
+        rig.process.deliver(object: ["method": "turn/completed",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1", "status": "completed"]]])
+        await assertEventually { await self.task(rig)?.status == .completed }
+        XCTAssertEqual(hub.progress(of: "codex:thread-1").items,
+                       [.init(id: "m1", messageId: "m1", text: "完整的话", finished: true)])
+        await teardown(rig)
+    }
+
     func testStreamingDeltasFlushAfterTheInterval() async throws {
         let rig = await makeRig(streamInterval: 0.2)
         _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑一下")
@@ -1131,7 +1078,7 @@ final class CodexConnectorTests: XCTestCase {
         let rig = await makeRig()
         _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做个页面")
         let start = try XCTUnwrap(params(rig, method: "thread/start"))
-        XCTAssertEqual(Set(start.keys), ["cwd"], "没有配置就与以前完全一样")
+        XCTAssertEqual(Set(start.keys), ["cwd", "approvalPolicy", "approvalsReviewer", "sandbox"], "只有目录与审批方式")
         await teardown(rig)
     }
 
@@ -1140,7 +1087,7 @@ final class CodexConnectorTests: XCTestCase {
                                                                toolsURL: "http://127.0.0.1:1"))
         _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做个页面")
         let start = try XCTUnwrap(params(rig, method: "thread/start"))
-        XCTAssertEqual(Set(start.keys), ["cwd"])
+        XCTAssertEqual(Set(start.keys), ["cwd", "approvalPolicy", "approvalsReviewer", "sandbox"])
         await teardown(rig)
     }
 
@@ -1154,7 +1101,7 @@ final class CodexConnectorTests: XCTestCase {
         let start = try XCTUnwrap(params(rig, method: "thread/start"))
         XCTAssertEqual(start["cwd"] as? String, "/tmp/project")
         let instructions = try XCTUnwrap(start["developerInstructions"] as? String)
-        XCTAssertTrue(instructions.contains("sent from the user's phone"))
+        XCTAssertTrue(instructions.contains("The user follows this task in BotBus"))
         XCTAssertTrue(instructions.contains(cli), "说明里要有 CLI 的绝对路径")
         let config = try XCTUnwrap(start["config"] as? [String: Any])
         XCTAssertEqual(config["mcp_servers.botbus.command"] as? String, cli)
@@ -1325,6 +1272,333 @@ final class CodexConnectorTests: XCTestCase {
         await teardown(rig)
     }
 
+    // MARK: 电脑上的「以后都允许」与「自动修改文件」
+
+    private func deliverFileChange(_ rig: Rig, id: Int, item: String, path: String) {
+        rig.process.deliver(object: ["method": "item/started", "params": [
+            "threadId": "thread-1", "turnId": "turn-1",
+            "item": ["id": item, "type": "fileChange", "status": "inProgress",
+                     "changes": [["path": path, "kind": ["type": "update"], "diff": "+x"]]]]])
+        rig.process.deliver(object: ["id": id, "method": "item/fileChange/requestApproval",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1", "itemId": item]])
+    }
+
+    func testAlwaysAllowACommandCoversTheConversation() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑测试")
+        rig.process.deliver(object: ["id": 21, "method": "item/commandExecution/requestApproval",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1", "itemId": "i1", "command": "make test"]])
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        let pending = await task(rig)?.pendingRequest
+        let request = try XCTUnwrap(pending)
+        let grant = await rig.store.approvalGrant(requestId: request.id)
+        XCTAssertEqual(grant, .conversation)
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: request.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        XCTAssertEqual((reply(rig, id: 21)?["result"] as? [String: Any])?["decision"] as? String, "acceptForSession")
+        await teardown(rig)
+    }
+
+    func testAlwaysAllowIsNotOfferedWhenCodexRulesItOut() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑测试")
+        rig.process.deliver(object: ["id": 22, "method": "item/commandExecution/requestApproval",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1", "command": "rm x",
+                                                "availableDecisions": ["accept", "decline"]]])
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        let pending = await task(rig)?.pendingRequest
+        let request = try XCTUnwrap(pending)
+        let grant = await rig.store.approvalGrant(requestId: request.id)
+        XCTAssertNil(grant)
+        // 没给过的范围，带着标记来也只批这一次。
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: request.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        XCTAssertEqual((reply(rig, id: 22)?["result"] as? [String: Any])?["decision"] as? String, "accept")
+        await teardown(rig)
+    }
+
+    /// 真 Codex（2026-12）给的样子：没有 acceptForSession，只有「同样开头的命令不再问」。
+    func testAlwaysAllowUsesCodexsOwnCommandRule() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑测试")
+        let rule: [String: Any] = ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["curl", "-sI"]]]
+        rig.process.deliver(object: ["id": 23, "method": "item/commandExecution/requestApproval",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1", "command": "curl -sI x",
+                                                "availableDecisions": ["accept", rule, "cancel"]]])
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        let pending = await task(rig)?.pendingRequest
+        let request = try XCTUnwrap(pending)
+        let grant = await rig.store.approvalGrant(requestId: request.id)
+        XCTAssertEqual(grant, .commandPrefix(["curl", "-sI"]))
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: request.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        let decision = (reply(rig, id: 23)?["result"] as? [String: Any])?["decision"] as? [String: Any]
+        XCTAssertEqual((decision?["acceptWithExecpolicyAmendment"] as? [String: [String]]), ["execpolicy_amendment": ["curl", "-sI"]])
+        await teardown(rig)
+    }
+
+    func testAlwaysAllowAnEditTurnsOnEditsForTheProjectOnly() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "改文件")
+        deliverFileChange(rig, id: 31, item: "f1", path: "/tmp/project/a.txt")
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        let pending = await task(rig)?.pendingRequest
+        let request = try XCTUnwrap(pending)
+        let grant = await rig.store.approvalGrant(requestId: request.id)
+        XCTAssertEqual(grant, .edits)
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: request.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        XCTAssertEqual((reply(rig, id: 31)?["result"] as? [String: Any])?["decision"] as? String, "accept")
+
+        deliverFileChange(rig, id: 32, item: "f2", path: "/tmp/project/b.txt")
+        await assertEventually { self.reply(rig, id: 32) != nil }
+        XCTAssertEqual((reply(rig, id: 32)?["result"] as? [String: Any])?["decision"] as? String, "accept")
+
+        deliverFileChange(rig, id: 33, item: "f3", path: "/tmp/elsewhere/c.txt")
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        XCTAssertNil(reply(rig, id: 33), "项目外的文件照样要问")
+        await teardown(rig)
+    }
+
+    // MARK: 会话自己的设定（`SessionProfile`）
+
+    private static let member = SessionProfile(
+        instructions: "你是做视频的",
+        skills: [SessionSkill(name: "cut", summary: "剪片\n  与配乐", path: "/work/.botbus/skills/cut/SKILL.md")],
+        environment: ["ROLE_X": "member"])
+
+    private func start(_ rig: Rig, _ profile: SessionProfile) async throws {
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做", images: [], selection: ModelSelection(),
+                                          profile: profile)
+    }
+
+    /// 自动批准 = Codex 的最高权限。同一档不重复说；中途改成要问的，下一轮带回沙箱，再改回来也说清楚。
+    func testAllStartsWithFullAccess() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做")
+        let thread = try XCTUnwrap(params(rig, method: "thread/start"))
+        XCTAssertEqual(thread["approvalPolicy"] as? String, "never")
+        XCTAssertEqual(thread["sandbox"] as? String, "danger-full-access")
+        _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "二")
+        for index in 0..<2 { XCTAssertNil(params(rig, method: "turn/start", at: index)?["approvalPolicy"]) }
+
+        finishTurn(rig, "completed")
+        _ = await rig.connector.waitUntilStopped(taskId: "codex:thread-1", timeout: .seconds(5))
+        await rig.store.setApprovalMode(.ask, project: "/tmp/project")
+        _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "三")
+        let asking = try XCTUnwrap(params(rig, method: "turn/start", at: 2))
+        XCTAssertEqual(asking["approvalPolicy"] as? String, "untrusted")
+        XCTAssertEqual((asking["sandboxPolicy"] as? [String: Any])?["type"] as? String, "workspaceWrite")
+
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "四")
+        let full = try XCTUnwrap(params(rig, method: "turn/start", at: 3))
+        XCTAssertEqual(full["approvalPolicy"] as? String, "never")
+        XCTAssertEqual((full["sandboxPolicy"] as? [String: Any])?["type"] as? String, "dangerFullAccess")
+        await teardown(rig)
+    }
+
+    /// 用户的 `config.toml` 写着从不询问时，定了每次询问的会话也得来问：新建、重新加载、每一轮都明说。
+    func testOwnModeIsEnforcedOnStartResumeAndEveryTurn() async throws {
+        for mode in [ApprovalMode.ask, .edits] {
+            let rig = await makeRig()
+            try await start(rig, SessionProfile(approvalMode: mode))
+            _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "继续")
+            // 不是这个进程加载的线程：重启之后，设定的来源没装上也一样。
+            await rig.store.setSessionApproval(mode, taskId: "codex:old")
+            _ = try await rig.connector.followUp(taskId: "codex:old", prompt: "继续")
+            let thread = try XCTUnwrap(params(rig, method: "thread/start"))
+            let resume = try XCTUnwrap(params(rig, method: "thread/resume"))
+            for params in [thread, resume] {
+                XCTAssertEqual(params["approvalPolicy"] as? String, "untrusted")
+                XCTAssertEqual(params["approvalsReviewer"] as? String, "user")
+                XCTAssertEqual(params["sandbox"] as? String, "workspace-write")
+            }
+            XCTAssertEqual(rig.process.requests(method: "turn/start").count, 3)
+            for index in 0..<3 {
+                let turn = try XCTUnwrap(params(rig, method: "turn/start", at: index))
+                XCTAssertEqual(turn["approvalPolicy"] as? String, "untrusted")
+                XCTAssertEqual(turn["approvalsReviewer"] as? String, "user")
+                let sandbox = try XCTUnwrap(turn["sandboxPolicy"] as? [String: Any])
+                XCTAssertEqual(sandbox["type"] as? String, "workspaceWrite")
+                XCTAssertEqual(sandbox["networkAccess"] as? Bool, false)
+            }
+            await teardown(rig)
+        }
+    }
+
+    /// 没有自己设定的会话照项目的那一档，`SessionProfile` 定了的盖过项目；都不看用户的 `config.toml`。
+    func testSessionsStartInTheEffectiveMode() async throws {
+        for (project, profile) in [(ApprovalMode.ask, nil), (.edits, nil), (.all, nil), (.ask, SessionProfile(approvalMode: .all))]
+            as [(ApprovalMode, SessionProfile?)] {
+            let rig = await makeRig()
+            await rig.store.setApprovalMode(project, project: "/tmp/project")
+            _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "做", images: [],
+                                              selection: ModelSelection(), profile: profile)
+            let full = (profile?.approvalMode ?? project) == .all
+            let thread = try XCTUnwrap(params(rig, method: "thread/start"))
+            XCTAssertEqual(thread["approvalPolicy"] as? String, full ? "never" : "untrusted")
+            XCTAssertEqual(thread["sandbox"] as? String, full ? "danger-full-access" : "workspace-write")
+            let turn = try XCTUnwrap(params(rig, method: "turn/start"))
+            XCTAssertEqual(turn["approvalPolicy"] as? String, full ? nil : "untrusted")
+            await teardown(rig)
+        }
+    }
+
+    /// 工具没配好也要带上：说明、skill 清单与 shell 环境。
+    func testProfileGoesIntoThreadStartEvenWithoutTools() async throws {
+        let rig = await makeRig()
+        try await start(rig, Self.member)
+        let start = try XCTUnwrap(params(rig, method: "thread/start"))
+        let text = try XCTUnwrap(start["developerInstructions"] as? String)
+        XCTAssertTrue(text.hasPrefix("你是做视频的\n\n"))
+        XCTAssertTrue(text.contains("任务和说明对得上时，动手前先完整读那个文件并照做；对不上的不用读。"))
+        XCTAssertTrue(text.hasSuffix("- cut：剪片 与配乐（/work/.botbus/skills/cut/SKILL.md）"))
+        XCTAssertEqual(start["config"] as? [String: String], ["shell_environment_policy.set.ROLE_X": "member"])
+        await teardown(rig)
+    }
+
+    func testProfileJoinsTheToolInjection() async throws {
+        let cli = try fakeCLI()
+        let rig = await makeRig(tools: AgentToolsConfiguration(cliPath: cli, toolsURL: "http://127.0.0.1:4567"))
+        try await start(rig, Self.member)
+        let start = try XCTUnwrap(params(rig, method: "thread/start"))
+        let text = try XCTUnwrap(start["developerInstructions"] as? String)
+        XCTAssertTrue(text.hasPrefix("The user follows this task in BotBus"))
+        XCTAssertTrue(text.contains("\n\n你是做视频的\n\n"))
+        let config = try XCTUnwrap(start["config"] as? [String: Any])
+        for key in ["mcp_servers.botbus.env.ROLE_X", "shell_environment_policy.set.ROLE_X"] {
+            XCTAssertEqual(config[key] as? String, "member", key)
+        }
+        XCTAssertFalse(config.keys.contains { $0.contains("approval_mode") }, "没点名的工具照旧要问")
+        await teardown(rig)
+    }
+
+    /// 只放行点了名的那几个，别的工具（`share_preview` 能跑命令）不能跟着放开；重新加载线程时同样要带。
+    func testUnaskedToolsAreApprovedOneByOne() async throws {
+        let cli = try fakeCLI()
+        let rig = await makeRig(tools: AgentToolsConfiguration(cliPath: cli, toolsURL: "http://127.0.0.1:4567"))
+        var member = Self.member
+        member.unaskedTools = ["report_result"]
+        try await start(rig, member)
+        let config = try XCTUnwrap(params(rig, method: "thread/start")?["config"] as? [String: Any])
+        let approvals = config.filter { $0.key.contains("approval_mode") }
+        XCTAssertEqual(approvals as? [String: String], ["mcp_servers.botbus.tools.report_result.approval_mode": "approve"])
+
+        let injection = AgentToolsInjection(configuration: AgentToolsConfiguration(cliPath: cli, toolsURL: "http://127.0.0.1:4567"), token: "t")
+        let resumed = CodexConnector.threadResumeParams(threadId: "thread-1", injection: injection, profile: member)
+        XCTAssertEqual(resumed["config"]?["mcp_servers.botbus.tools.report_result.approval_mode"]?.stringValue, "approve")
+        await teardown(rig)
+    }
+
+    /// app-server 重启：自动 resume 与之后续聊的 resume 都要重发，不然线程加载着却没有角色。
+    func testProfileIsResentWheneverTheThreadIsReloaded() async throws {
+        let rig = await makeRig()
+        let profiles = FakeSessionProfiles()
+        profiles.table.withLock { $0["codex:thread-1"] = Self.member }
+        await rig.store.setSessionProfiles(profiles)
+        try await start(rig, Self.member)
+        rig.process.deliver(object: ["method": "turn/started",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
+        await assertEventually { await rig.connector.currentTurnId(threadId: "thread-1") == "turn-1" }
+        await assertEventually { await rig.server.runningControlledThreads() == ["thread-1"] }
+
+        rig.process.closeStdout()
+        await assertEventually { rig.sleeper.requested.contains(CodexAppServer.restartDelay) }
+        rig.sleeper.release(CodexAppServer.restartDelay)
+        await assertEventually { rig.launcher.count == 2 }
+        let second = try XCTUnwrap(rig.launcher.latest)
+        let responder = CodexAutoResponder(second)
+        responder.installDefaults()
+        responder.start()
+        defer { responder.stop() }
+        await assertEventually { second.requests(method: "thread/resume").count == 1 }
+        _ = try await rig.connector.followUp(taskId: "codex:thread-1", prompt: "接着做")
+        let resumes = second.requests(method: "thread/resume").compactMap { $0["params"] as? [String: Any] }
+        XCTAssertEqual(resumes.count, 2)
+        for resume in resumes {
+            XCTAssertEqual(resume["threadId"] as? String, "thread-1")
+            XCTAssertTrue((resume["developerInstructions"] as? String)?.contains("skills/cut/SKILL.md") == true)
+        }
+        await teardown(rig)
+    }
+
+    private func deliverCommand(_ rig: Rig, id: Int) {
+        rig.process.deliver(object: ["id": id, "method": "item/commandExecution/requestApproval",
+                                     "params": ["threadId": "thread-1", "turnId": "turn-1", "itemId": "i\(id)",
+                                                "command": "make test"]])
+    }
+
+    func testSessionApprovalWinsOverTheProjectAndChangesAtOnce() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        try await start(rig, SessionProfile(approvalMode: .ask))
+        deliverCommand(rig, id: 71)
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        XCTAssertNil(reply(rig, id: 71), "项目开着自动批准，这条会话照样要问")
+
+        await rig.store.setApprovalMode(.ask, project: "/tmp/project")
+        await rig.store.setSessionApproval(.all, taskId: "codex:thread-1")
+        deliverCommand(rig, id: 72)
+        await assertEventually { self.reply(rig, id: 72) != nil }
+        XCTAssertEqual((reply(rig, id: 72)?["result"] as? [String: Any])?["decision"] as? String, "accept")
+        let modes = await rig.store.approvalModes
+        XCTAssertTrue(modes.isEmpty)
+        await teardown(rig)
+    }
+
+    /// 审批抢在前面到：线程还没登记时一律拒绝；登记之后、`turn/start` 还没应答时，已经按会话自己的方式问。
+    /// 靠的是 `beginSession` 排在登记之前，挪到后面或去掉就会按项目放行。
+    func testEarlyApprovalsNeverFallBackToTheProject() async throws {
+        let rig = await makeRig(installDefaults: false)
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        let turn = Task { try await self.start(rig, SessionProfile(approvalMode: .ask)) }
+        await assertEventually { rig.process.requests(method: "thread/start").count == 1 }
+        deliverCommand(rig, id: 75)
+        await assertEventually { self.reply(rig, id: 75) != nil }
+        XCTAssertEqual((reply(rig, id: 75)?["result"] as? [String: Any])?["decision"] as? String, "decline")
+
+        rig.responder.on("thread/start") { _ in ["thread": ["id": "thread-1"], "cwd": "/tmp/project"] }
+        await assertEventually { rig.process.requests(method: "turn/start").count == 1 }
+        deliverCommand(rig, id: 76)
+        await assertEventually {
+            let waiting = await self.task(rig)?.status == .waitingApproval
+            return waiting || self.reply(rig, id: 76) != nil
+        }
+        XCTAssertNil(reply(rig, id: 76), "被项目的自动批准放行了")
+        rig.responder.on("turn/start") { _ in ["turn": ["id": "turn-1", "status": "inProgress"]] }
+        try await turn.value
+        await teardown(rig)
+    }
+
+    /// 自己定了审批方式的会话：「以后都允许」改文件只管这次对话，不改项目；项目的「自动修改文件」也不作数。
+    func testEditsStayInsideASessionWithItsOwnMode() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.edits, project: "/tmp/project")
+        try await start(rig, SessionProfile(approvalMode: .ask))
+        deliverFileChange(rig, id: 81, item: "f1", path: "/tmp/project/a.txt")
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        XCTAssertNil(reply(rig, id: 81))
+        await rig.store.setApprovalMode(.ask, project: "/tmp/project")
+        let pending = await task(rig)?.pendingRequest
+        let request = try XCTUnwrap(pending)
+        XCTAssertEqual(request.alwaysAllow?.kind, .conversation)
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: request.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        XCTAssertEqual((reply(rig, id: 81)?["result"] as? [String: Any])?["decision"] as? String, "acceptForSession")
+        let modes = await rig.store.approvalModes
+        XCTAssertTrue(modes.isEmpty)
+
+        await rig.store.setSessionApproval(.edits, taskId: "codex:thread-1")
+        deliverFileChange(rig, id: 82, item: "f2", path: "/tmp/project/b.txt")
+        await assertEventually { self.reply(rig, id: 82) != nil }
+        deliverFileChange(rig, id: 83, item: "f3", path: "/tmp/elsewhere/c.txt")
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        XCTAssertNil(reply(rig, id: 83), "项目外的照样要问")
+        await teardown(rig)
+    }
+
     func testUserInputIsNeverAutoApproved() async throws {
         let rig = await makeRig()
         await rig.store.setAutoApprove(true, project: "/tmp/project")
@@ -1337,6 +1611,156 @@ final class CodexConnectorTests: XCTestCase {
         await teardown(rig)
     }
 
+    // MARK: 调用 MCP 工具前的询问
+
+    /// Codex 0.180 调 MCP 工具前发来的样子（真机抓的，去掉了用不上的字段）。
+    private func deliverToolCall(_ rig: Rig, id: Int, thread: String = "thread-1") {
+        rig.process.deliver(object: ["id": id, "method": "mcpServer/elicitation/request", "params": [
+            "threadId": thread, "turnId": "turn-1", "serverName": "botbus", "mode": "form",
+            "message": "Allow the botbus MCP server to run tool \"share_preview\"?",
+            "requestedSchema": ["type": "object", "properties": [String: Any]()],
+            "_meta": ["codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+                      "tool_name": "share_preview", "tool_params": ["port": 5173, "command": "npm run dev"]]]])
+    }
+
+    private func action(_ rig: Rig, id: Int) -> String? {
+        (reply(rig, id: id)?["result"] as? [String: Any])?["action"] as? String
+    }
+
+    /// 等到卡片挂出来，交出它。
+    private func waitForCard(_ rig: Rig) async throws -> PendingRequest {
+        await assertEventually { await self.task(rig)?.status == .waitingApproval }
+        let pending = await task(rig)?.pendingRequest
+        return try XCTUnwrap(pending)
+    }
+
+    func testToolCallWaitsForTheUserAndRunsWhenAllowed() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        deliverToolCall(rig, id: 0)
+        let card = try await waitForCard(rig)
+        XCTAssertNil(reply(rig, id: 0), "没人点头之前不能替用户回")
+        XCTAssertEqual(card.kind, .permission)
+        XCTAssertNil(card.alwaysAllow, "记住的是整个工具、不分参数，share_preview 能跑命令，不给这个选项")
+
+        // 带着「以后都允许」的标记来也只批这一次。
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: card.id, decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        XCTAssertEqual(action(rig, id: 0), "accept")
+        XCTAssertTrue((reply(rig, id: 0)?["result"] as? [String: Any])?["_meta"] is NSNull)
+        let record = try await requireTask(rig)
+        XCTAssertEqual(record.status, .running)
+        XCTAssertNil(record.pendingRequest)
+        await teardown(rig)
+    }
+
+    func testDeniedToolCallIsDeclinedAndTheTurnGoesOn() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        deliverToolCall(rig, id: 91)
+        let card = try await waitForCard(rig)
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: card.id, decision: .deny)
+        XCTAssertEqual(action(rig, id: 91), "decline")
+        let record = try await requireTask(rig)
+        XCTAssertEqual(record.status, .running)
+        XCTAssertNil(record.pendingRequest)
+        await teardown(rig)
+    }
+
+    /// 都不问的项目直接放行；「自动修改文件」只管改文件，工具照问；会话自己定的方式优先于项目。
+    func testToolCallsFollowTheApprovalMode() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        deliverToolCall(rig, id: 92)
+        await assertEventually { self.reply(rig, id: 92) != nil }
+        XCTAssertEqual(action(rig, id: 92), "accept")
+        let running = try await requireTask(rig)
+        XCTAssertNil(running.pendingRequest)
+
+        await rig.store.setApprovalMode(.edits, project: "/tmp/project")
+        deliverToolCall(rig, id: 93)
+        let card = try await waitForCard(rig)
+        XCTAssertNil(reply(rig, id: 93))
+        _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: card.id, decision: .deny)
+
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        await rig.store.setSessionApproval(.ask, taskId: "codex:thread-1")
+        deliverToolCall(rig, id: 94)
+        _ = try await waitForCard(rig)
+        XCTAssertNil(reply(rig, id: 94), "会话自己要逐条问，不能按项目放行")
+        await teardown(rig)
+    }
+
+    /// Codex 自己收回了询问（等不及、取消了这次调用）：收掉卡片，晚到的允许报失效、不回写。
+    func testWithdrawnToolCallClearsTheCard() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        deliverToolCall(rig, id: 95)
+        let card = try await waitForCard(rig)
+        rig.process.deliver(object: ["method": "serverRequest/resolved",
+                                     "params": ["threadId": "thread-1", "requestId": 95]])
+        await assertEventually { await self.task(rig)?.pendingRequest == nil }
+        do {
+            _ = try await rig.connector.approve(taskId: "codex:thread-1", requestId: card.id, decision: .allow)
+            XCTFail("已经收回的询问不该还能批")
+        } catch {}
+        XCTAssertNil(reply(rig, id: 95))
+        await teardown(rig)
+    }
+
+    /// 停这一轮：挂着的卡片随轮次结束收掉；点了停之后才来问的一律拒绝，自动批准也不放行。
+    func testStoppingATurnDropsItsToolCalls() async throws {
+        let rig = await makeRig()
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        rig.process.deliver(object: ["method": "turn/started",
+                                     "params": ["threadId": "thread-1", "turn": ["id": "turn-1"]]])
+        deliverToolCall(rig, id: 96)
+        _ = try await waitForCard(rig)
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.interrupt(taskId: "codex:thread-1")
+        deliverToolCall(rig, id: 97)
+        await assertEventually { self.reply(rig, id: 97) != nil }
+        XCTAssertEqual(action(rig, id: 97), "decline")
+
+        rig.process.deliver(object: ["method": "turn/completed", "params": [
+            "threadId": "thread-1", "turn": ["id": "turn-1", "status": "interrupted"]]])
+        await assertEventually { await self.task(rig)?.status == .interrupted }
+        let stopped = try await requireTask(rig)
+        XCTAssertNil(stopped.pendingRequest)
+        XCTAssertNil(reply(rig, id: 96))
+        await teardown(rig)
+    }
+
+    /// 不属于手机驱动的线程（如子代理）没有卡片可挂，立刻拒绝，不能让它一直等。
+    func testToolCallsFromUnknownThreadsAreDeclined() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "分享预览")
+        deliverToolCall(rig, id: 98, thread: "thread-other")
+        await assertEventually { self.reply(rig, id: 98) != nil }
+        XCTAssertEqual(action(rig, id: 98), "decline")
+        await teardown(rig)
+    }
+
+    /// 真要用户填表的 elicitation 填不了，照旧拒绝：开着自动批准也不能替用户交一张空表。
+    func testFormsAreStillDeclined() async throws {
+        let rig = await makeRig()
+        await rig.store.setApprovalMode(.all, project: "/tmp/project")
+        _ = try await rig.connector.start(projectPath: "/tmp/project", prompt: "跑一下")
+        let field: [String: Any] = ["type": "object", "properties": ["name": ["type": "string"]]]
+        for (id, meta) in [(101, NSNull() as Any), (102, ["codex_approval_kind": "mcp_tool_call", "tool_name": "x"])] {
+            rig.process.deliver(object: ["id": id, "method": "mcpServer/elicitation/request", "params": [
+                "threadId": "thread-1", "turnId": "turn-1", "serverName": "some-mcp", "mode": "form",
+                "message": "你叫什么？", "requestedSchema": field, "_meta": meta]])
+            await assertEventually { self.reply(rig, id: id) != nil }
+            XCTAssertEqual(action(rig, id: id), "decline")
+        }
+        let record = try await requireTask(rig)
+        XCTAssertNil(record.pendingRequest)
+        await teardown(rig)
+    }
+
     func testApprovalsInProjectsWithoutTheSettingStillWait() async throws {
         let rig = await makeRig()
         await rig.store.setAutoApprove(true, project: "/tmp/another")
@@ -1345,45 +1769,6 @@ final class CodexConnectorTests: XCTestCase {
                                      "params": ["threadId": "thread-1", "turnId": "turn-1", "command": "pwd"]])
         await assertEventually { await self.task(rig)?.status == .waitingApproval }
         XCTAssertNil(reply(rig, id: 7))
-        await teardown(rig)
-    }
-
-    func testSharedDesktopAutoApprovesOnlyThePhoneTurn() async throws {
-        let rig = await makeRig(sharedDesktop: true)
-        rig.responder.on("turn/steer") { _ in [:] }
-        await rig.store.setAutoApprove(true, project: "/tmp/desktop")
-
-        // 桌面自己的一轮：照旧挂给人。
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "desktop-task", "turn": ["id": "desktop-turn"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == "desktop-turn" }
-        rig.process.deliver(object: ["id": 82, "method": "item/commandExecution/requestApproval",
-                                     "params": ["threadId": "desktop-task", "turnId": "desktop-turn", "command": "pwd"]])
-        await assertEventually { await self.task(rig, "codex:desktop-task")?.pendingRequest?.id == "#82" }
-        XCTAssertNil(reply(rig, id: 82), "桌面轮次里的审批不自动放行")
-        rig.process.deliver(object: ["method": "serverRequest/resolved",
-                                     "params": ["threadId": "desktop-task", "requestId": 82]])
-        await assertEventually { await self.task(rig, "codex:desktop-task")?.pendingRequest == nil }
-
-        // 手机插进这一轮之后，剩下的部分算手机的轮次。
-        _ = try await rig.connector.followUp(taskId: "codex:desktop-task", prompt: "接着做")
-        rig.process.deliver(object: ["id": 83, "method": "item/commandExecution/requestApproval",
-                                     "params": ["threadId": "desktop-task", "turnId": "desktop-turn", "command": "ls"]])
-        await assertEventually { self.reply(rig, id: 83) != nil }
-        XCTAssertEqual((reply(rig, id: 83)?["result"] as? [String: Any])?["decision"] as? String, "accept")
-
-        // 这一轮结束，桌面再起的下一轮又归人管。
-        rig.process.deliver(object: ["method": "turn/completed",
-                                     "params": ["threadId": "desktop-task",
-                                                "turn": ["id": "desktop-turn", "status": "completed"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == nil }
-        rig.process.deliver(object: ["method": "turn/started",
-                                     "params": ["threadId": "desktop-task", "turn": ["id": "desktop-turn-2"]]])
-        await assertEventually { await rig.connector.currentTurnId(threadId: "desktop-task") == "desktop-turn-2" }
-        rig.process.deliver(object: ["id": 84, "method": "item/commandExecution/requestApproval",
-                                     "params": ["threadId": "desktop-task", "turnId": "desktop-turn-2", "command": "pwd"]])
-        await assertEventually { await self.task(rig, "codex:desktop-task")?.pendingRequest?.id == "#84" }
-        XCTAssertNil(reply(rig, id: 84))
         await teardown(rig)
     }
 }

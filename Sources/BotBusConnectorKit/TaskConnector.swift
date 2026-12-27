@@ -37,9 +37,16 @@ public struct ConnectorError: LocalizedError, Hashable, Sendable, FailureDiagnos
     public let containsPrivateDetail: Bool
     /// 协议 3.7：连接器认出的失败原因，分发器原样放进 `CommandResult.diagnosis`。
     public let diagnosis: FailureDiagnosis?
+    /// 命令失败了，可它起的那一轮没能确认停下，还可能在改文件：分发器据此不删刚建的 worktree。
+    public let mayStillBeRunning: Bool
+    /// `mayStillBeRunning` 时是哪条会话（带前缀的任务 id），放进回执；nil = 连 id 都没拿到。
+    public let runningTaskId: String?
 
-    public init(_ message: String, containsPrivateDetail: Bool = false, diagnosis: FailureDiagnosis? = nil) {
+    public init(_ message: String, containsPrivateDetail: Bool = false, diagnosis: FailureDiagnosis? = nil,
+                mayStillBeRunning: Bool = false, runningTaskId: String? = nil) {
         self.message = message
+        self.mayStillBeRunning = mayStillBeRunning
+        self.runningTaskId = runningTaskId
         self.containsPrivateDetail = containsPrivateDetail
         self.diagnosis = diagnosis
     }
@@ -90,6 +97,14 @@ public protocol TaskConnector: Sendable {
     func start(projectPath: String, prompt: String, images: [URL],
                selection: ModelSelection) async throws -> ConnectorOutcome
 
+    /// 能不能给会话附带 `SessionProfile`（说明、skill、自己的审批方式）。只有 Codex 与 Claude 能。
+    var supportsSessionProfile: Bool { get }
+
+    /// 新建时附带会话的设定。之后每次起进程、重新加载线程，连接器自己经 `TaskStore.sessionProfile(for:)` 要回来再带上。
+    /// 不支持的收到非 nil 的 `profile` 要报错：悄悄丢掉的话，agent 会在没有约束的情况下跑起来。
+    func start(projectPath: String, prompt: String, images: [URL], selection: ModelSelection,
+               profile: SessionProfile?) async throws -> ConnectorOutcome
+
     /// 对已存在的任务续聊。Codex 若线程不在进程中要先 `thread/resume`。`images` 同 `start`。
     func followUp(taskId: String, prompt: String, images: [URL]) async throws -> ConnectorOutcome
 
@@ -108,18 +123,46 @@ public protocol TaskConnector: Sendable {
     func approve(taskId: String, requestId: String, decision: Command.Approve.Decision,
                  answers: [String: [String]]?) async throws -> ConnectorOutcome
 
-    /// 中断当前轮次。
+    /// 这个目录里打 `/` 能选的命令（`AgentCommand`）。问不到、不支持都是空的，不抛。
+    func commands(workingDirectory: String) async -> [AgentCommand]
+
+    /// 中断当前轮次。返回 = 已经在停了，不等它停稳（见 `waitUntilStopped`）；本来就停着的再调一次也算成功。
     func interrupt(taskId: String) async throws -> ConnectorOutcome
+
+    /// 等这条会话里 BotBus 起的那一轮真的停下：进程已经退出、后端确认轮次结束，之后不会再改文件。只等，不负责中断。
+    /// 没有 BotBus 起的轮次立刻返回 true；到时限还没停、或这个 agent 确认不了返回 false。`timeout` 为零 = 只查一次。
+    func waitUntilStopped(taskId: String, timeout: Duration) async -> Bool
 
     /// 协议 3.4：会话被手机「合并并结束」后，给后端一个收尾的机会（Codex 归档线程）。尽力而为，不抛；
     /// 会话本身已经由 `TaskStore.hide` 从列表里拿掉了。默认什么都不做（Claude 的 transcript 留在磁盘上）。
     func deleteTask(taskId: String) async throws
 
     func discard(taskId: String) async
+
+    /// 把一条早就不在列表里的会话重新登记进来（电脑上的对话隔多久都能接着聊），随后分发器才会对它下命令。
+    /// 自己维护会话表的连接器（Claude）要实现；按 id 现查的默认什么都不做。
+    func restore(_ task: TaskRecord) async throws
+
+    /// 有项目或会话的 `ApprovalMode` 改了：要告诉正在跑的那一轮的连接器（Claude）实现。默认什么都不做。
+    func approvalModeChanged() async
+
+    /// 空闲的会话也一直归本连接器管（Claude：没有只读观察者来接手）。
+    var keepsOwnershipOfIdleTasks: Bool { get }
 }
 
 public extension TaskConnector {
     var runsUnderBotBus: Bool { true }
+    var keepsOwnershipOfIdleTasks: Bool { false }
+    var supportsSessionProfile: Bool { false }
+
+    /// 默认按没停处理：说不准的不能让人以为已经停了。
+    public func waitUntilStopped(taskId: String, timeout: Duration) async -> Bool { false }
+
+    public func approvalModeChanged() async {}
+
+    public func commands(workingDirectory: String) async -> [AgentCommand] { [] }
+
+    public func restore(_ task: TaskRecord) async throws {}
 
     public func deleteTask(taskId: String) async throws {
         throw ConnectorError("这个 Agent 不支持删除电脑端会话")
@@ -141,13 +184,19 @@ public extension TaskConnector {
 
     public func start(projectPath: String, prompt: String, images: [URL],
                selection: ModelSelection) async throws -> ConnectorOutcome {
-        guard selection.isEmpty else { throw ConnectorError("这个 agent 不能从手机选模型") }
+        guard selection.isEmpty else { throw ConnectorError("这个 agent 不能选模型") }
         return try await start(projectPath: projectPath, prompt: prompt, images: images)
+    }
+
+    public func start(projectPath: String, prompt: String, images: [URL], selection: ModelSelection,
+                      profile: SessionProfile?) async throws -> ConnectorOutcome {
+        guard profile == nil else { throw ConnectorError("这个 agent 不支持会话设定") }
+        return try await start(projectPath: projectPath, prompt: prompt, images: images, selection: selection)
     }
 
     public func followUp(taskId: String, prompt: String, images: [URL],
                   selection: ModelSelection) async throws -> ConnectorOutcome {
-        guard selection.isEmpty else { throw ConnectorError("这个 agent 不能从手机换模型") }
+        guard selection.isEmpty else { throw ConnectorError("这个 agent 不能换模型") }
         return try await followUp(taskId: taskId, prompt: prompt, images: images)
     }
 

@@ -44,6 +44,34 @@ final class CodexPendingRequestTests: XCTestCase {
         XCTAssertLessThanOrEqual(request.summary.count, CodexConnector.summaryLimit)
     }
 
+    private func toolCall(_ params: JSONValue, tool: JSONValue = "share_preview") -> PendingRequest {
+        make("mcpServer/elicitation/request",
+             ["serverName": "botbus", "mode": "form", "message": "Allow the botbus MCP server to run tool?",
+              "requestedSchema": ["type": "object", "properties": [:]],
+              "_meta": ["codex_approval_kind": "mcp_tool_call", "tool_name": tool, "tool_params": params]],
+             kind: .permission)
+    }
+
+    func testToolCallNamesTheToolAndShowsEveryArgument() {
+        let request = toolCall(["port": 5173, "command": "npm run dev\nport: 80", "open": true, "tags": ["a/b"]])
+        XCTAssertEqual(request.summary, "botbus · share_preview 请求授权")
+        XCTAssertEqual(request.summaryPhrase, .requestPermission(tool: "botbus · share_preview"))
+        XCTAssertEqual(request.detail, "command: npm run dev\n  port: 80\nopen: true\nport: 5173\ntags: [\"a/b\"]")
+        XCTAssertNil(request.detailPhrases, "入参是原文")
+        XCTAssertNil(toolCall([:]).detail)
+
+        let unnamed = toolCall([:], tool: .null)
+        XCTAssertEqual(unnamed.summary, "Allow the botbus MCP server to run tool?")
+        XCTAssertNil(unnamed.summaryPhrase, "摘要是 Codex 的原话")
+    }
+
+    /// 一个很长的参数不能把要执行的命令挤出卡片。
+    func testLongArgumentsDoNotHideTheOthers() throws {
+        let detail = try XCTUnwrap(toolCall(["a": .string(String(repeating: "x", count: 9000)), "command": "rm -rf build"]).detail)
+        XCTAssertTrue(detail.hasSuffix("x…\ncommand: rm -rf build"))
+        XCTAssertLessThanOrEqual(detail.count, CodexConnector.detailLimit)
+    }
+
     func testFileChangeNamesTheFilesAndKeepsTheDiffAsDetail() {
         let changes = [CodexFileChange(path: "/tmp/p/a.swift", kind: "update", diff: "-a\n+b"),
                        CodexFileChange(path: "/tmp/p/b.swift", kind: "add", diff: "+c")]

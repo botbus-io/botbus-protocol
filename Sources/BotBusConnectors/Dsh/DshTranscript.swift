@@ -156,6 +156,10 @@ public struct DshTranscriptDecoder: Sendable {
     // MARK: - 进程
 
     /// 起只读的解码进程；stderr 丢掉（可能带路径与内容，不收）。超时强制结束并报错。
+    ///
+    /// 等退出靠 `terminationHandler`，**不能用 `waitUntilExit()`**：这里在一条线程上起、在另一条上等，而 macOS 的
+    /// Foundation 在每条线程上按地址记着它起过的 `Process`，对象释放了也不划掉。新的 `Process` 用上旧地址、
+    /// 等它的线程正好记着这个地址，就会一直等一个只投给起它那条线程的通知，子进程早退了也不返回。
     public static let runProcess: Runner = { node, arguments, timeout in
         try Task.checkCancellation()
         let process = Process()
@@ -167,6 +171,9 @@ public struct DshTranscriptDecoder: Sendable {
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
+        // 必须在起之前挂上：退出得快时，起了再挂可能错过。
+        let exited = OneShotContinuation<Void>()
+        process.terminationHandler = { _ in exited.resume(returning: ()) }
         do {
             try PlatformProcess.run(process)
         } catch {
@@ -186,15 +193,16 @@ public struct DshTranscriptDecoder: Sendable {
         let timer = DispatchWorkItem(block: stop)
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
         let data: Data = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+            let data: Data = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let data = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
                     // 读完就关：Linux 的 Foundation 不会在 EOF 时替你关读端，每读一次会话记录就漏一个描述符。
                     try? stdout.fileHandleForReading.close()
-                    process.waitUntilExit()
                     continuation.resume(returning: data)
                 }
             }
+            try? await exited.value()
+            return data
         } onCancel: {
             stop()
         }

@@ -212,7 +212,7 @@ extension AcpConnector {
     /// 经反向连接新建（spec「命令对应」）：常驻型 agent 的清单可以不写 command，靠声明了 `newSession` 的连接。
     func startOverReverse(projectPath: String, prompt: String, images: [URL]) async throws -> ConnectorOutcome {
         guard let pair = links.first(where: { $0.value.capabilities.newSession }) else {
-            throw ConnectorError("\(spec.name) 没有配置启动命令，也没有在电脑上运行，没法从手机新建任务")
+            throw ConnectorError("\(spec.name) 没有配置启动命令，也没有在电脑上运行，没法新建任务")
         }
         let (owner, link) = (pair.key, pair.value)
         guard images.isEmpty else { throw ConnectorError("这个 Agent 暂不支持发图") }
@@ -221,7 +221,7 @@ extension AcpConnector {
         let sessionId: String
         do {
             sessionId = try await AcpClient(peer: link.peer)
-                .newSession(cwd: projectPath, mcpServers: injection.map { [.botbus($0)] } ?? [])
+                .newSession(cwd: projectPath, mcpServers: injection.map(AcpMcpServer.botbus) ?? [])
         } catch {
             throw await failure(error)
         }

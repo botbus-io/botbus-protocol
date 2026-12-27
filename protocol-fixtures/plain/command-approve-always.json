@@ -1,0 +1,12 @@
+{
+  "id": "9e4f5061-7283-4d94-9ea5-c6d7e8f90123",
+  "createdAt": "2026-12-26T08:32:00Z",
+  "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+  "kind": "approve",
+  "approve": {
+    "taskId": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+    "requestId": "toolu_01ExampleAlways",
+    "decision": "allow",
+    "always": true
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "agents": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "name": "Demo 的 MacBook Pro",
+      "platform": "macos",
+      "online": true,
+      "lastSeenAt": "2026-12-26T08:30:00Z",
+      "appVersion": "1.2.0",
+      "connectors": [
+        {
+          "kind": "claude",
+          "displayName": "Claude Code",
+          "available": true,
+          "enabled": true,
+          "status": "ok",
+          "taskCount": 2,
+          "canAutoApprove": true,
+          "canAutoEdit": true
+        },
+        {
+          "kind": "codex",
+          "displayName": "Codex",
+          "available": true,
+          "enabled": true,
+          "status": "ok",
+          "taskCount": 1,
+          "canAutoApprove": true,
+          "canAutoEdit": true
+        },
+        {
+          "kind": "pi",
+          "displayName": "Pi",
+          "available": true,
+          "enabled": true,
+          "status": "ok",
+          "taskCount": 0
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "source": "claude",
+      "title": "把登录页改成深色主题",
+      "projectPath": "/Users/demo/Projects/demo-app",
+      "projectName": "demo-app",
+      "status": "waitingApproval",
+      "pendingRequest": {
+        "id": "toolu_01ExampleAlways",
+        "kind": "command",
+        "summary": "Bash",
+        "detail": "npm test -- login",
+        "alwaysAllow": {
+          "kind": "rules",
+          "items": [
+            "Bash(npm test:*)"
+          ]
+        }
+      },
+      "origin": "watch",
+      "controllable": true,
+      "startedAt": "2026-12-26T08:10:00Z",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "autoEdit": true,
+      "conversation": true
+    },
+    {
+      "id": "codex:01a0b000-0000-7000-8000-000000000312",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "source": "codex",
+      "title": "整理发布脚本",
+      "projectPath": "/Users/demo/Projects/website",
+      "projectName": "website",
+      "status": "waitingApproval",
+      "pendingRequest": {
+        "id": "req-312",
+        "kind": "command",
+        "summary": "执行命令：git fetch origin",
+        "summaryPhrase": {
+          "kind": "runCommand",
+          "text": "git fetch origin"
+        },
+        "alwaysAllow": {
+          "kind": "commandPrefix",
+          "items": [
+            "git",
+            "fetch"
+          ]
+        }
+      },
+      "origin": "watch",
+      "controllable": true,
+      "startedAt": "2026-12-26T08:10:00Z",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "conversation": true
+    },
+    {
+      "id": "claude:7d9a3e4c-5f6b-4c7d-8e8f-9a0b1c2d3e4f",
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "source": "claude",
+      "title": "在终端里开的会话",
+      "projectPath": "/Users/demo/Projects/demo-app",
+      "projectName": "demo-app",
+      "status": "idle",
+      "origin": "desktop",
+      "controllable": true,
+      "startedAt": "2026-12-26T08:10:00Z",
+      "updatedAt": "2026-12-26T08:28:00Z",
+      "autoEdit": true
+    }
+  ],
+  "projects": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/demo-app",
+      "name": "demo-app",
+      "lastUsedAt": "2026-12-26T08:28:00Z",
+      "pinned": false,
+      "autoEdit": true
+    },
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/website",
+      "name": "website",
+      "lastUsedAt": "2026-12-26T08:28:00Z",
+      "pinned": false
+    }
+  ],
+  "recentResults": [],
+  "recentMessages": [],
+  "seq": 12,
+  "generatedAt": "2026-12-26T08:30:00Z"
+}

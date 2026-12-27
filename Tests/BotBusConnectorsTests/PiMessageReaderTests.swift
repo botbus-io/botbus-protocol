@@ -76,8 +76,8 @@ final class PiMessageReaderTests: XCTestCase {
         XCTAssertEqual(messages.map(\.id), ["a27", "u28", "a28", "u29", "a29"], "最近的几条，升序")
 
         (messages, hasMore) = try await reader().messages(taskId: "pi:s", limit: 100)
-        XCTAssertEqual(messages.count, TaskMessages.maxMessages, "上限是协议的 40")
-        XCTAssertTrue(hasMore)
+        XCTAssertEqual(messages.count, 60, "电脑上往上翻要得比 40 多；发给手机的上限由分发器截")
+        XCTAssertFalse(hasMore)
 
         (messages, hasMore) = try await reader().messages(taskId: "pi:s", limit: 40)
         XCTAssertEqual(messages.count, 40)

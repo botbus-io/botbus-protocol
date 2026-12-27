@@ -324,10 +324,12 @@ public struct AcpMcpServer: Hashable, Sendable {
         self.env = env
     }
 
-    /// 把 `botbus` MCP 注给 agent：第三方 agent 不用做任何适配就能把产物回传给手机。
-    public static func botbus(_ injection: AgentToolsInjection) -> AcpMcpServer {
-        AcpMcpServer(name: AgentToolsInjection.mcpServerName, command: injection.configuration.cliPath,
-                     args: ["mcp"], env: injection.environment)
+    /// 把 `botbus` MCP 注给 agent：第三方 agent 不用做任何适配就能把产物回传给手机。用户连上的应用各多一个。
+    public static func botbus(_ injection: AgentToolsInjection) -> [AcpMcpServer] {
+        injection.mcpServers.map {
+            AcpMcpServer(name: $0.name, command: injection.configuration.cliPath, args: $0.arguments,
+                         env: injection.environment)
+        }
     }
 
     public var json: JSONValue {

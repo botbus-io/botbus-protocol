@@ -39,50 +39,62 @@ public struct CodexThreadReader {
             LIMIT ?
             """, [.integer(sinceMs), .integer(Int64(Self.maxTasks))])
 
-        var tasks: [TaskRecord] = []
-        for row in rows {
-            guard let id = row["id"]?.string, let cwd = row["cwd"]?.string,
-                  let updatedMs = row["updated_at_ms"]?.int else { continue }
-            let createdMs = row["created_at_ms"]?.int ?? updatedMs
-            let updatedAt = Date(timeIntervalSince1970: Double(updatedMs) / 1000)
+        return try rows.compactMap { try Self.task(from: $0, history: history, agentId: agentId, now: current) }
+    }
 
-            // 这两条用 try 而不是 try?：history 库缺表或忙锁时吞掉错误，会把所有任务静默显示成 idle、没有最后消息。
-            let latestTurn = try history.query(
-                "SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
-                [.text(id)]).first
-            let lastItem = try history.query(
-                """
-                SELECT item_json FROM thread_items
-                WHERE thread_id = ? AND item_type = 'agentMessage'
-                ORDER BY rollout_ordinal DESC, updated_at_ordinal DESC LIMIT 1
-                """, [.text(id)]).first
+    /// 按 id 读一条线程，不看 7 天的窗口，归档的也读。库里没有就是 nil。
+    public func readTask(threadId: String, agentId: String) throws -> TaskRecord? {
+        let state = try SQLiteDatabase(path: stateDatabasePath)
+        let history = try SQLiteDatabase(path: historyDatabasePath)
+        let rows = try state.query("""
+            SELECT id, cwd, name, title, first_user_message, created_at_ms, updated_at_ms, model, reasoning_effort
+            FROM threads WHERE id = ? LIMIT 1
+            """, [.text(threadId)])
+        return try rows.first.flatMap { try Self.task(from: $0, history: history, agentId: agentId, now: now()) }
+    }
 
-            let status = Self.status(turnStatus: latestTurn?["status"]?.string, updatedAt: updatedAt, now: current)
-            let rawTitle = [row["name"]?.string, row["title"]?.string, row["first_user_message"]?.string]
-                .compactMap { $0.map(Self.singleLine) }
-                .first { !$0.isEmpty }
-            let projectName = URL(fileURLWithPath: cwd).lastPathComponent
+    private static func task(from row: [String: SQLiteValue], history: SQLiteDatabase, agentId: String,
+                             now current: Date) throws -> TaskRecord? {
+        guard let id = row["id"]?.string, let cwd = row["cwd"]?.string,
+              let updatedMs = row["updated_at_ms"]?.int else { return nil }
+        let createdMs = row["created_at_ms"]?.int ?? updatedMs
+        let updatedAt = Date(timeIntervalSince1970: Double(updatedMs) / 1000)
 
-            tasks.append(TaskRecord(
-                id: "codex:\(id)",
-                agentId: agentId,
-                source: .codex,
-                title: Self.truncate(rawTitle ?? projectName, limit: Self.titleLimit),
-                projectPath: cwd,
-                projectName: projectName,
-                status: status,
-                lastMessage: Self.agentMessageText(from: lastItem?["item_json"]?.string)
-                    .map { Self.truncate($0, limit: Self.messageLimit) },
-                pendingRequest: nil,
-                origin: .desktop,
-                controllable: status != .running,
-                startedAt: ProtocolJSON.timestamp(Date(timeIntervalSince1970: Double(createdMs) / 1000)),
-                updatedAt: ProtocolJSON.timestamp(updatedAt),
-                // 协议 3.2：线程上记着的模型与强度（桌面上最后一次选的），不合法的值不报——对端会拒收整条。
-                model: row["model"]?.string.flatMap { ModelOption.isValidId($0) ? $0 : nil },
-                effort: row["reasoning_effort"]?.string.flatMap { ModelOption.isValidEffort($0) ? $0 : nil }))
-        }
-        return tasks
+        // 这两条用 try 而不是 try?：history 库缺表或忙锁时吞掉错误，会把所有任务静默显示成 idle、没有最后消息。
+        let latestTurn = try history.query(
+            "SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+            [.text(id)]).first
+        let lastItem = try history.query(
+            """
+            SELECT item_json FROM thread_items
+            WHERE thread_id = ? AND item_type = 'agentMessage'
+            ORDER BY rollout_ordinal DESC, updated_at_ordinal DESC LIMIT 1
+            """, [.text(id)]).first
+
+        let status = Self.status(turnStatus: latestTurn?["status"]?.string, updatedAt: updatedAt, now: current)
+        let rawTitle = [row["name"]?.string, row["title"]?.string, row["first_user_message"]?.string]
+            .compactMap { $0.map(Self.singleLine) }
+            .first { !$0.isEmpty }
+        let projectName = URL(fileURLWithPath: cwd).lastPathComponent
+
+        return TaskRecord(
+            id: "codex:\(id)",
+            agentId: agentId,
+            source: .codex,
+            title: Self.truncate(rawTitle ?? projectName, limit: Self.titleLimit),
+            projectPath: cwd,
+            projectName: projectName,
+            status: status,
+            lastMessage: Self.agentMessageText(from: lastItem?["item_json"]?.string)
+                .map { Self.truncate($0, limit: Self.messageLimit) },
+            pendingRequest: nil,
+            origin: .desktop,
+            controllable: status != .running,
+            startedAt: ProtocolJSON.timestamp(Date(timeIntervalSince1970: Double(createdMs) / 1000)),
+            updatedAt: ProtocolJSON.timestamp(updatedAt),
+            // 协议 3.2：线程上记着的模型与强度（桌面上最后一次选的），不合法的值不报——对端会拒收整条。
+            model: row["model"]?.string.flatMap { ModelOption.isValidId($0) ? $0 : nil },
+            effort: row["reasoning_effort"]?.string.flatMap { ModelOption.isValidEffort($0) ? $0 : nil })
     }
 
     /// 最近项目：projects 表按更新时间降序，取每个项目 position=0 的根目录，最多 30 个。

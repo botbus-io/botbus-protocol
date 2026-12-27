@@ -35,13 +35,12 @@ public actor ClaudeConnector: TaskConnector {
     static let maxSessions = 200
     /// 等 `claude -p` 吐出 `system/init`（里面才有 session id）的上限。
     /// 命令回执只表示"后端已接受"，不该为了它等一整轮。
-    /// Windows 上放宽到 60 秒：只装了 Claude 桌面版的电脑用它自带的 claude.exe，桌面版同时开着一堆会话时，
+    /// 放宽到 60 秒的由来：Windows 上只装了 Claude 桌面版的电脑用它自带的 claude.exe，桌面版同时开着一堆会话时，
     /// 从起进程到 init 实测要 15–20 秒（4 核虚拟机，含 SessionStart hook），20 秒的上限会让手机上的新任务白白失败。
-    #if os(Windows)
+    /// 别的平台也一样：插件的启动 hook 可能就要几十秒，而到点会把进程结束掉，宁可多等。
     static let sessionIDTimeout: TimeInterval = 60
-    #else
-    static let sessionIDTimeout: TimeInterval = 20
-    #endif
+    /// 这一轮还没起好就被人停了。
+    static let stoppedBeforeStart = ConnectorError("这一轮已经停止")
     /// `claude` 一行 init 都没吐就退出了（参数不认、没登录……）。新建时认它来决定要不要去掉 `--name` 重起。
     static let exitedWithoutSessionID = ConnectorError("claude 退出了，没有拿到 session id")
     /// `claude` 退出后最多再等 stdout 的 EOF 这么久。它起的后台进程（Bash 工具、MCP server）会继承 stdout，
@@ -129,6 +128,10 @@ public actor ClaudeConnector: TaskConnector {
     private var supportedEfforts: [String]?
     /// 问 `claude` 它有哪些模型（`ClaudeModels.list`）。nil = 不问，只报写死的别名（测试、没传的调用方）。
     private let modelLister: ModelLister?
+    private let accountEnvironment: @Sendable () throws -> [String: String]
+    private let commandLister: CommandLister?
+    /// 目录 → 问到的斜杠命令。
+    private var commandLists: [String: (commands: [AgentCommand], at: Date)] = [:]
     /// `claude` 自己报的模型列表；nil = 没问或没问到，退回写死的别名（`ClaudeModels.options`）。
     private var listedModels: [ClaudeListedModel]?
     /// 上一次问列表（问没问到都算）的时间，与当时那份 claude（软链接解析到底的路径）。
@@ -142,6 +145,15 @@ public actor ClaudeConnector: TaskConnector {
     private let now: @Sendable () -> Date
     private let tools: @Sendable () -> AgentToolsConfiguration?
     private let registry: TaskContextRegistry
+    /// 逐字输出送到这里给桌面对话页看；nil = 没人看。
+    private let progress: TurnProgressHub?
+    /// 有没有人能在别处替终端里的会话批审批（配对了手机）。见 `holdForApproval`。
+    private let hasRemoteApprover: @Sendable () async -> Bool
+    /// 本机的 claude 认不认 `--include-partial-messages`，和 `supportedEfforts` 一起从 `--help` 里读。
+    private var supportsPartialMessages: Bool
+    /// 认不认 `--session-id` / `--settings`，同上。
+    private var supportsSessionID: Bool
+    private var supportsSettings: Bool
 
     private var sessions: [String: Session] = [:]
     /// 挂起的审批：requestId → 从哪条路回答（电脑上会话的 hook 响应，或自己子进程的 stdin）。
@@ -160,6 +172,8 @@ public actor ClaudeConnector: TaskConnector {
             case control(ClaudeControlChannel, requestID: String, input: Data)
         }
         let channel: Channel
+        /// 能「以后都允许」时，范围与选了它要带回去的那份。
+        var always: (grant: ApprovalGrant, updates: Data)?
         let token = UUID()
 
         var isControl: Bool {
@@ -173,13 +187,14 @@ public actor ClaudeConnector: TaskConnector {
         }
 
         /// 送出回答；送不到（hook 已超时、这一轮已结束）返回 false。
-        func answer(_ decision: ClaudePermissionDecision) -> Bool {
+        func answer(_ decision: ClaudePermissionDecision, always: Bool = false) -> Bool {
             switch channel {
             case .hook(let hold):
                 return hold.answer(.json(ClaudeHookOutput.permission(decision)))
             case .control(let stdin, let requestID, let input):
                 return stdin.send(ClaudeControlOutput.response(requestID: requestID, decision: decision,
-                                                               originalInput: input))
+                                                               originalInput: input,
+                                                               updatedPermissions: always ? self.always?.updates : nil))
             }
         }
 
@@ -210,6 +225,14 @@ public actor ClaudeConnector: TaskConnector {
     /// 正在起 `--resume`、还没拿到 session id 的会话。这几秒里 `ownProcesses` 还没登记，
     /// 期间到达的续聊同样要排队（actor 在等 id 时会重入）。
     private var launching: Set<String> = []
+    /// 起好了、还没拿到 session id 的进程，键是续聊的会话；新建的还没有 id，用 `new:` 开头的临时键。
+    private var startingProcesses: [String: Process] = [:]
+    /// 人要停、进程还没退出的会话：状态照旧是运行中，审批一律拒绝，退出之后（`finish`）才记 interrupted。
+    private var stopping: Set<String> = []
+    private var stopTiming = PlatformProcess.StopTiming()
+    private var sessionIDLimit = ClaudeConnector.sessionIDTimeout
+    /// 结束上次崩溃留下的 claude（`ProcessLedger`）。每次运行只等第一回，见 `reclaimLeftovers`。
+    private var leftoverCleanup: Task<Void, Never>?
     /// 最近一次 `publish` 的那一趟：后来的等它推完再推，见 `publish(notify:)`。
     private var lastPublish: Task<Void, Never>?
     /// `--resume` 分支出新 session 后，旧 session id 就放在这里。
@@ -254,6 +277,7 @@ public actor ClaudeConnector: TaskConnector {
     private var modelVersions: [String: [Int]] = [:]
     /// 模型列表改过、还没随快照发出去（任务事件不带连接器信息）。
     private var modelsChanged = false
+    private var registrationGate: (@Sendable () async -> Void)?
 
     /// - Parameters:
     ///   - tools: 每次起子进程时现取；nil 或不可用 = 不注入 agent 工具。
@@ -262,7 +286,12 @@ public actor ClaudeConnector: TaskConnector {
     ///   - turnEndCheckInterval: nil = `ClaudeConnector.turnEndCheckInterval`；测试传短的。
     ///   - presenceSweepInterval: nil = `ClaudeConnector.presenceSweepInterval`；测试直接调 `sweepPresence()`。
     ///   - approvalTimeout: nil = `LocalHookServer.defaultHoldTimeout`（与 hook 挂起同一个上限）；测试传短的。
+    ///   - progress: 逐字输出的去处；nil = 不要逐字输出，也不加 `--include-partial-messages`。
+    ///   - hasRemoteApprover: 此刻有没有配对的手机；没有时不挂住终端里会话的审批。
+    ///   - accountEnvironment: 每次起 `claude` 前现取、叠进子进程环境的变量（宿主用它换登录的账户）；
+    ///     抛错时这一轮不起，不能悄悄用成别的账户。
     ///   - modelLister: 问 `claude` 有哪些模型；宿主传 `liveModelLister`，nil = 只报写死的别名。
+    ///   - commandLister: 问一个目录里有哪些斜杠命令；宿主传 `liveCommandLister`，nil = 不列。
     public init(store: TaskStore,
                 paths: ClaudePaths = ClaudePaths(),
                 binary: @escaping @Sendable () -> String? = { ClaudePaths.detectClaudeBinary() },
@@ -274,14 +303,26 @@ public actor ClaudeConnector: TaskConnector {
                 turnEndCheckInterval: TimeInterval? = nil,
                 presenceSweepInterval: TimeInterval? = nil,
                 approvalTimeout: TimeInterval? = nil,
-                modelLister: ModelLister? = nil) {
+                accountEnvironment: @escaping @Sendable () throws -> [String: String] = { [:] },
+                modelLister: ModelLister? = nil,
+                commandLister: CommandLister? = nil,
+                progress: TurnProgressHub? = nil,
+                hasRemoteApprover: @escaping @Sendable () async -> Bool = { true }) {
         self.store = store
         self.modelLister = modelLister
+        self.accountEnvironment = accountEnvironment
+        self.commandLister = commandLister
         self.paths = paths
         self.binary = binary
         self.directoryProbe = directoryProbe
         let executable = binary()
-        self.supportedEfforts = ClaudeModels.efforts(forBinary: executable)
+        let help = ClaudeModels.help(forBinary: executable)
+        self.supportedEfforts = help.flatMap(ClaudeModels.efforts(inHelp:))
+        self.supportsPartialMessages = help?.contains(Self.partialMessagesFlag) == true
+        self.supportsSessionID = help?.contains("--session-id <") == true
+        self.supportsSettings = help?.contains("--settings <") == true
+        self.progress = progress
+        self.hasRemoteApprover = hasRemoteApprover
         self.effortsBinary = executable.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         self.now = now
         self.tools = tools
@@ -307,16 +348,18 @@ public actor ClaudeConnector: TaskConnector {
     }
 
     /// 停连接器：放掉所有挂起的审批（让 Claude Code 回落到自己的弹窗，而不是干等；自己的子进程里按拒绝回），
-    /// 并终止我们自己起的子进程。
-    public func stop() {
+    /// 并终止我们自己起的子进程，等它们真的退出（最多几秒）才返回。
+    public func stop() async {
         for hold in holds.values { hold.release("BotBus 已停止，这次没有执行") }
         holds.removeAll()
         for stdin in controls.values { stdin.close() }
         controls.removeAll()
         questionHolds.removeAll()
         queued.removeAll()
-        for process in ownProcesses.values where process.isRunning { process.terminate() }
+        let processes = Array(ownProcesses.values) + Array(startingProcesses.values)
         ownProcesses.removeAll()
+        startingProcesses.removeAll()
+        stopping.removeAll()
         superseded.removeAll()
         for refresh in titleRefreshes.values { refresh.cancel() }
         titleRefreshes.removeAll()
@@ -326,6 +369,26 @@ public actor ClaudeConnector: TaskConnector {
         presenceSweep = nil
         transcriptMissing.removeAll()
         desktopMissing.removeAll()
+        let timing = stopTiming
+        await withTaskGroup(of: Void.self) { group in
+            for process in processes {
+                group.addTask { await PlatformProcess.stop(process, interrupting: false, timing: timing) }
+            }
+        }
+    }
+
+    /// 解除配对之后连接器还在跑（桌面对话）：放掉挂着等手机的外部审批，Claude Code 立刻回落到自己的弹窗。
+    /// 自己起的那些轮次不动，桌面上还能回答。
+    public func releaseExternalApprovals() async {
+        let external = holds.filter { !$0.value.isControl }
+        guard !external.isEmpty else { return }
+        for (requestID, hold) in external {
+            holds.removeValue(forKey: requestID)
+            questionHolds.removeValue(forKey: requestID)
+            hold.release("")
+            _ = settle(requestID)
+        }
+        await publish()
     }
 
     /// 手机发起新一轮之前看一眼挑中的 claude 换没换：换了就重读它认的强度，之前问到的模型列表是另一份 claude 的、
@@ -336,7 +399,11 @@ public actor ClaudeConnector: TaskConnector {
         let resolved = executable.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         guard resolved != effortsBinary else { return }
         effortsBinary = resolved
-        let efforts = ClaudeModels.efforts(forBinary: executable)
+        let help = ClaudeModels.help(forBinary: executable)
+        supportsPartialMessages = help?.contains(Self.partialMessagesFlag) == true
+        supportsSessionID = help?.contains("--session-id <") == true
+        supportsSettings = help?.contains("--settings <") == true
+        let efforts = help.flatMap(ClaudeModels.efforts(inHelp:))
         guard efforts != supportedEfforts || listedModels != nil else { return }
         supportedEfforts = efforts
         listedModels = nil
@@ -347,10 +414,32 @@ public actor ClaudeConnector: TaskConnector {
     // MARK: - 模型列表
 
     /// 问 `claude` 有哪些模型，签名见 `ClaudeModels.list(binary:)`；问不到返回 nil。
-    public typealias ModelLister = @Sendable (_ binary: String) async -> [ClaudeListedModel]?
+    public typealias ModelLister = @Sendable (_ binary: String, _ environment: [String: String]) async -> [ClaudeListedModel]?
 
     /// 真的去问本机的 `claude`（起一次不带 prompt 的 `claude -p`，不花 token、不留会话）。
-    public static let liveModelLister: ModelLister = { await ClaudeModels.list(binary: $0) }
+    public static let liveModelLister: ModelLister = { await ClaudeModels.list(binary: $0, environment: $1) }
+
+    /// 问 `claude` 在一个目录里有哪些斜杠命令，见 `ClaudeCommands`；问不到返回 nil。
+    public typealias CommandLister = @Sendable (_ binary: String, _ environment: [String: String],
+                                                _ directory: String) async -> [AgentCommand]?
+    public static let liveCommandLister: CommandLister = {
+        await ClaudeCommands.list(binary: $0, environment: $1, directory: $2)
+    }
+
+    /// 问到的命令用多久：打一个 `/` 要等一秒多，不能每次都问；自己新写的命令也不能一直不出现。
+    static let commandListTTL: TimeInterval = 5 * 60
+
+    public func commands(workingDirectory: String) async -> [AgentCommand] {
+        guard let commandLister, let executable = binary(), let account = try? accountEnvironment() else { return [] }
+        if let cached = commandLists[workingDirectory], now().timeIntervalSince(cached.at) < Self.commandListTTL {
+            return cached.commands
+        }
+        guard let commands = await commandLister(executable, account, workingDirectory) else {
+            return commandLists[workingDirectory]?.commands ?? []
+        }
+        commandLists[workingDirectory] = (commands, now())
+        return commands
+    }
 
     /// 问到的列表用多久：别名会随 Claude Code 升级指到新模型，换账号后能用的模型也会变。
     static let modelListTTL: TimeInterval = 30 * 60
@@ -365,14 +454,26 @@ public actor ClaudeConnector: TaskConnector {
             return
         }
         refreshSupportedEfforts()
-        guard let modelLister, let executable = binary() else { return }
+        guard let modelLister, let executable = binary(), let account = try? accountEnvironment() else { return }
         let resolved = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
         let listing = Task { [weak self] in
-            let listed = await modelLister(executable)
+            let listed = await modelLister(executable, account)
             await self?.applyListedModels(listed, binary: resolved)
         }
         modelListing = listing
         await listing.value
+    }
+
+    /// 换了登录的账户：之前问到的模型列表是上一个账户的，丢掉重问。正在跑的轮次不受影响，下一轮起用新账户。
+    public func accountChanged() async {
+        await modelListing?.value
+        listedModels = nil
+        modelsListedAt = nil
+        commandLists = [:]
+        remapSessionModels()
+        if store.connectors.setModels(modelOptions, for: .claude) { modelsChanged = true }
+        await refreshModels()
+        await publish(notify: false)
     }
 
     /// 这次问到的换上；没问到（nil）时同一份 claude 之前问到的留着——多半是一时的（超时、刚好没网）。
@@ -546,6 +647,8 @@ public actor ClaudeConnector: TaskConnector {
     /// 那边管自动批准（协议 3.3）。hook 与控制协议并行、先答者生效，所以这里立刻回空，免得同一次审批两张卡。
     private func holdForApproval(_ event: ClaudeHookEvent) async -> LocalHookServer.Reply {
         if isOwnTurn(event.sessionID) { return .now(.noContent) }
+        // 没配对也会跑（桌面对话）：这时没有手机来回答，挂住只会让终端里的人白等到超时。
+        guard await hasRemoteApprover() else { return .now(.noContent) }
         let requestID = event.toolUseID ?? UUID().uuidString
         let hold = LocalHookServer.Hold(timeout: LocalHookServer.defaultHoldTimeout)
         let pending = PendingHold(channel: .hook(hold))
@@ -612,7 +715,7 @@ public actor ClaudeConnector: TaskConnector {
             holds.removeValue(forKey: key)
             questionHolds.removeValue(forKey: key)
             if settle(key) { await publish() }
-        case .canUseTool(let requestID, let toolName, let input, let toolUseID):
+        case .canUseTool(let requestID, let toolName, let input, let toolUseID, let suggestions):
             guard let sessionID else {
                 // init 之前不会有工具调用；真遇到了也归不到任务上，只能拒绝。
                 stdin.send(ClaudeControlOutput.response(requestID: requestID,
@@ -620,17 +723,38 @@ public actor ClaudeConnector: TaskConnector {
                                                         originalInput: input))
                 return
             }
+            // 管道已经关了（起会话超时、正在结束它）：回答送不到，也不该再冒出一张卡片。
+            guard stdin.isOpen else { return }
             let object = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any]
             let asked = ClaudeAskedQuestions(toolName: toolName, input: object)
             let cwd = sessions[sessionID]?.projectPath ?? workingDirectory
-            if asked == nil, await store.autoApproves(taskId: taskId(for: sessionID), workingDirectory: cwd) {
-                Self.log.info("项目已开自动批准，放行 \(toolName, privacy: .public)")
+            let approved = asked == nil
+                ? await store.autoApproves(taskId: taskId(for: sessionID), workingDirectory: cwd) : false
+            // 人已经要停了：进程退出之前它想做什么都不放行，自动批准也不行。
+            guard !stopping.contains(sessionID) else {
+                stdin.send(ClaudeControlOutput.response(requestID: requestID, decision: .deny(message: "用户停止了这一轮"),
+                                                        originalInput: input))
+                return
+            }
+            if approved {
+                Self.log.info("已开自动批准，放行 \(toolName, privacy: .public)")
                 stdin.send(ClaudeControlOutput.response(requestID: requestID, decision: .allow(updatedInput: nil),
                                                         originalInput: input))
                 return
             }
             let key = toolUseID ?? requestID
-            let pending = PendingHold(channel: .control(stdin, requestID: requestID, input: input))
+            var always = asked == nil
+                ? suggestions?.grant(toolName: toolName, input: object, workingDirectory: cwd) : nil
+            // 改文件的「以后都允许」记在项目上。「不在项目中」没有项目可记；会话有自己的审批方式时，记到项目上
+            // 等于把它的放权漏给同项目的所有对话。这两种只能一条条来。
+            if always?.grant == .edits, await !editsBelongToProject(sessionID, cwd: cwd) { always = nil }
+            await store.setApprovalGrant(always?.grant, requestId: key)
+            guard !stopping.contains(sessionID) else {
+                stdin.send(ClaudeControlOutput.response(requestID: requestID, decision: .deny(message: "用户停止了这一轮"),
+                                                        originalInput: input))
+                return
+            }
+            let pending = PendingHold(channel: .control(stdin, requestID: requestID, input: input), always: always)
             holds[key] = pending
             var event = ClaudeHookEvent.synthetic(kind: .permissionRequest, sessionID: sessionID, cwd: cwd)
             event.toolName = toolName
@@ -644,13 +768,18 @@ public actor ClaudeConnector: TaskConnector {
         }
     }
 
+    private func editsBelongToProject(_ sessionID: String, cwd: String) async -> Bool {
+        guard await store.sessionApproval(taskId: taskId(for: sessionID)) == nil else { return false }
+        return await store.autoApproveProject(forWorkingDirectory: cwd) != nil
+    }
+
     /// 控制协议里等太久的审批：按拒绝回，卡片收掉，这一轮接着跑（Claude 会说没拿到许可）。
     /// 卡片记进 `lateRequests`：手机上的旧卡片晚一步点到时改发续聊。
     private func expire(_ requestID: String, token: UUID) async {
         guard let hold = holds[requestID], hold.token == token else { return }
         holds.removeValue(forKey: requestID)
         questionHolds.removeValue(forKey: requestID)
-        hold.release("手机上一直没有回应，这次没有执行")
+        hold.release("用户一直没有回应，这次没有执行")
         if let session = sessions.values.first(where: { $0.pendingRequest?.id == requestID }),
            let request = session.pendingRequest {
             rememberLate(ClaudeLateRequest(sessionID: session.sessionID, request: request, transcriptPath: nil,
@@ -754,6 +883,7 @@ public actor ClaudeConnector: TaskConnector {
     /// 连接器每次启动调一次。扫描放在后台线程，期间 hook 照常进来；合并时 hook 已经建过的会话
     /// 以 hook 为准，只补它还不知道的标题与最后一条消息。补进来的是基线，不推通知。
     public func restoreRecentSessions() async {
+        startReclaiming()
         let directory = paths.projectsDirectory
         let roots = paths.desktopSessionsDirectories
         let current = now()
@@ -1034,6 +1164,10 @@ public actor ClaudeConnector: TaskConnector {
         await publish()
     }
 
+    /// 测试用：拿到 session id 之后、调用方登记会话之前停在这里。读 stdout 与等 id 的是两个任务，
+    /// 审批本来就可能在这段空当里到，只是平时太短、碰不上。
+    func setRegistrationGate(_ gate: (@Sendable () async -> Void)?) { registrationGate = gate }
+
     /// 测试用：等进行中的标题刷新都跑完。
     func waitForTitleRefreshes() async {
         while let refresh = titleRefreshes.values.first { await refresh.value }
@@ -1081,7 +1215,9 @@ public actor ClaudeConnector: TaskConnector {
 
     private func pruneIfNeeded() {
         guard sessions.count > Self.maxSessions else { return }
+        // 自己正跑着（或正要起）的不挤：刚放回来续聊的旧会话时间最老，第一个轮到的就是它。
         let doomed = sessions.values
+            .filter { !isOwnTurn($0.sessionID) }
             .sorted { $0.updatedAt < $1.updatedAt }
             .prefix(sessions.count - Self.maxSessions)
         for session in doomed {
@@ -1169,20 +1305,45 @@ public actor ClaudeConnector: TaskConnector {
         try await start(projectPath: projectPath, prompt: prompt, images: images, selection: ModelSelection())
     }
 
-    /// 协议 3.2：第一次 `claude -p` 就带上手机选的 `--model` / `--effort`，并记到会话上，之后每次 `--resume` 沿用。
     public func start(projectPath: String, prompt: String, images: [URL],
                       selection: ModelSelection) async throws -> ConnectorOutcome {
+        try await start(projectPath: projectPath, prompt: prompt, images: images, selection: selection, profile: nil)
+    }
+
+    public nonisolated var supportsSessionProfile: Bool { true }
+
+    /// 协议 3.2：第一次 `claude -p` 就带上手机选的 `--model` / `--effort`，并记到会话上，之后每次 `--resume` 沿用。
+    /// `profile` 同样每次都要重新带：`--plugin-dir` 只管这一个进程，见 `resume`。
+    public func start(projectPath: String, prompt: String, images: [URL], selection: ModelSelection,
+                      profile: SessionProfile?) async throws -> ConnectorOutcome {
+        await reclaimLeftovers()
         // 先查模型、再读图：不对就别起进程，也别签 token。
         await refreshModels(for: selection)
         let chosen = try Self.resolve(selection, current: nil, options: modelOptions ?? [])
         let input = try Self.stdinMessage(prompt: prompt, images: images)
-        let injection = await AgentToolsInjection.make(tools(), registry: registry)
+        let injection = await AgentToolsInjection.make(tools(), registry: registry, profile: profile)
         let executable = binary().map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         let name = executable != nil && executable == binaryWithoutName ? nil : Self.sessionName(for: prompt)
+        let projectMode = await store.approvalMode(forWorkingDirectory: projectPath)
+        let acceptsEdits = (profile?.approvalMode ?? projectMode) == .edits
+        let identify: @Sendable (String) async -> Void = { [store] id in
+            await store.beginSession(Self.protocolId(id), profile: profile)
+        }
         let launch = { (name: String?) in
-            try await self.run(arguments: Self.arguments(resuming: nil, injection: injection,
-                                                         model: chosen.model, effort: chosen.effort, name: name),
-                               workingDirectory: projectPath, environment: injection?.environment ?? [:], stdin: input)
+            // 自己定了审批方式的会话先定 id、先记后跑：起好与记下之间崩掉，重启后它仍是自己那一档，不跟着项目走。
+            var id: String?
+            if profile?.approvalMode != nil, self.supportsSessionID {
+                id = UUID().uuidString.lowercased()
+                await identify(id!)
+            }
+            return try await self.run(arguments: Self.arguments(resuming: nil, newID: id, injection: injection, profile: profile,
+                                                         acceptsEdits: acceptsEdits, own: profile?.approvalMode,
+                                                         guardsSettings: self.supportsSettings,
+                                                         model: chosen.model, effort: chosen.effort, name: name,
+                                                         partialMessages: self.wantsPartialMessages),
+                               workingDirectory: projectPath,
+                               environment: injection?.environment ?? profile?.environment ?? [:],
+                               stdin: input, newID: id, identify: identify)
         }
         let launched: Launch
         do {
@@ -1205,9 +1366,11 @@ public actor ClaudeConnector: TaskConnector {
             session.pendingRequest = existing.pendingRequest
         }
         sessions[sessionID] = session
+        await identify(sessionID)
         launched.registered()
         if let injection { await registry.bind(injection.token, taskId: taskId(for: sessionID)) }
         await publish()
+        await syncAcceptsEdits(sessionID)
         return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
     }
 
@@ -1221,6 +1384,11 @@ public actor ClaudeConnector: TaskConnector {
     public func followUp(taskId: String, prompt: String, images: [URL],
                          selection: ModelSelection) async throws -> ConnectorOutcome {
         let sessionID = try nativeID(taskId)
+        await reclaimLeftovers()
+        guard !store.processes.hasLeftover(running: Self.protocolId(sessionID)) else {
+            throw ConnectorError("上次留下的 claude 还在跑这个会话，没能结束它", mayStillBeRunning: true,
+                                 runningTaskId: Self.protocolId(sessionID))
+        }
         await refreshModels(for: selection)
         var chosen = (model: sessions[sessionID]?.chosenModel, effort: sessions[sessionID]?.chosenEffort)
         if !selection.isEmpty {
@@ -1251,7 +1419,17 @@ public actor ClaudeConnector: TaskConnector {
             queued[sessionID, default: []].append(turn)
             return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
         }
-        let newID = try await resume(sessionID, with: turn)
+        let newID: String
+        do {
+            newID = try await resume(sessionID, with: turn)
+        } catch {
+            // 没起来就不会有 `finish` 来取排着的：它们已经回过「收到」了，不能悄悄一直压着。
+            if queued.removeValue(forKey: sessionID) != nil, error as? ConnectorError != Self.stoppedBeforeStart {
+                markFailed(sessionID, error)
+                await publish()
+            }
+            throw error
+        }
         await publish()
         return ConnectorOutcome(taskId: newID, retainsLiveOwnership: true)
     }
@@ -1259,17 +1437,51 @@ public actor ClaudeConnector: TaskConnector {
     /// 在已有会话上跑一轮 `claude -p --resume`，返回实际的 session id。
     private func resume(_ sessionID: String, with turn: QueuedTurn) async throws -> String {
         let existing = sessions[sessionID]
-        let workingDirectory = existing?.projectPath ?? FileManager.default.currentDirectoryPath
+        // `claude --resume` 只认会话原来的目录；不知道就明说，不拿 BotBus 自己的当前目录顶上——
+        // 那样要么找不到会话，要么在不相干的地方改文件。
+        guard let workingDirectory = existing?.projectPath, !workingDirectory.isEmpty else {
+            throw ConnectorError("找不到这个会话原来的项目目录")
+        }
         // `--resume` 对桌面上正在交互的会话会**分支**出一个新 session，而不是接进原会话。
         // 分支出来后旧 session 从列表里移除（`superseded`），手机上只看到分支那一条。
         // 续聊沿用这条任务之前的 token（agent 若把它记在了别处也照样有效）；分支出新 session 时改绑到新 id。
         launching.insert(sessionID)
         defer { launching.remove(sessionID) }
-        let injection = await AgentToolsInjection.make(tools(), registry: registry, reusing: self.taskId(for: sessionID))
-        let launched = try await run(arguments: Self.arguments(resuming: sessionID, injection: injection,
-                                                               model: turn.model, effort: turn.effort),
-                                     workingDirectory: workingDirectory, environment: injection?.environment ?? [:],
-                                     stdin: turn.input)
+        do {
+            return try await launchResume(sessionID, with: turn, workingDirectory: workingDirectory, existing: existing)
+        } catch {
+            // 起到一半被人停了：进程已经退出，按停止收尾，不说成起不来。
+            guard stopping.remove(sessionID) != nil else { throw error }
+            apply(ClaudeHookEvent.synthetic(kind: .stop, sessionID: sessionID, cwd: workingDirectory)) { session, _ in
+                session.status = .interrupted
+                session.pendingRequest = nil
+            }
+            await publish()
+            throw Self.stoppedBeforeStart
+        }
+    }
+
+    private func launchResume(_ sessionID: String, with turn: QueuedTurn, workingDirectory: String,
+                              existing: Session?) async throws -> String {
+        progress?.beginTurn(self.taskId(for: sessionID))
+        // 会话的设定每次都重新要、重新带：少了 `--plugin-dir`，这一轮就认不得它的 skill（Unknown skill）。
+        let profile = await store.sessionProfile(for: self.taskId(for: sessionID))
+        let injection = await AgentToolsInjection.make(tools(), registry: registry, reusing: self.taskId(for: sessionID),
+                                                       profile: profile)
+        let own = await store.sessionApproval(taskId: self.taskId(for: sessionID))
+        let acceptsEdits = await store.approvalMode(taskId: self.taskId(for: sessionID),
+                                                    workingDirectory: workingDirectory) == .edits
+        let identify: @Sendable (String) async -> Void = { [store] id in
+            await store.continueSession(Self.protocolId(id), from: Self.protocolId(sessionID))
+        }
+        let launched = try await run(arguments: Self.arguments(resuming: sessionID, injection: injection, profile: profile,
+                                                               acceptsEdits: acceptsEdits, own: own,
+                                                               guardsSettings: supportsSettings,
+                                                               model: turn.model, effort: turn.effort,
+                                                               partialMessages: wantsPartialMessages),
+                                     workingDirectory: workingDirectory,
+                                     environment: injection?.environment ?? profile?.environment ?? [:],
+                                     stdin: turn.input, resuming: sessionID, identify: identify)
         let newID = launched.sessionID
         // 会话先改好再 await（绑 token）：这一轮的审批随时可能从 stdout 到（见 `handleControl`）。
         if newID != sessionID {
@@ -1297,11 +1509,13 @@ public actor ClaudeConnector: TaskConnector {
                 session, _ in if !earlyCard { session.status = .running }
             }
         }
+        await identify(newID)
         launched.registered()
         // 先把「开始跑了」推给 store，再 await 绑 token：进程若立刻失败，`finish` 会趁这个空当发布 failed，
         // store 就没见过 running——`turnEndCount` 不涨，「BotBus 起的这一轮」的标记漏给下一轮。
         await publish()
         if let injection { await registry.bind(injection.token, taskId: self.taskId(for: newID)) }
+        await syncAcceptsEdits(newID)
         return newID
     }
 
@@ -1317,7 +1531,7 @@ public actor ClaudeConnector: TaskConnector {
             let reply: ClaudePermissionDecision
             if decision == .deny {
                 // 不回答不等于中断：Claude 收到这句话会接着往下做，任务仍在跑。
-                reply = .deny(message: "用户在手机上跳过了这个问题")
+                reply = .deny(message: "用户跳过了这个问题")
             } else {
                 let mapped = asked.claudeAnswers(answers ?? [:])
                 guard !mapped.isEmpty else { throw ConnectorError("没有收到选项，请先选好再提交") }
@@ -1332,9 +1546,19 @@ public actor ClaudeConnector: TaskConnector {
         let allow = decision == .allow
         // hold 已经不在（hook 到了时限、手机那一轮超时已按拒绝回），或者还在字典里但送不出去了
         // （Claude Code 掐掉了 hook、清理任务还差零点几秒、进程已退出）。
+        var always = allow && ApprovalGrant.isRequested(answers)
+        // 卡片挂出来之后会话才有了自己的审批方式：只批这一次，不去改项目。
+        if always, holds[requestId]?.always?.grant == .edits,
+           await !editsBelongToProject(sessionID, cwd: sessions[sessionID]?.projectPath ?? "") { always = false }
         guard let hold = holds.removeValue(forKey: requestId),
-              hold.answer(allow ? .allow(updatedInput: nil) : .deny(message: "用户在手机上拒绝了")) else {
+              hold.answer(allow ? .allow(updatedInput: nil) : .deny(message: "用户拒绝了"), always: always) else {
             return try await answerLate(taskId: taskId, requestId: requestId, decision: decision, answers: answers)
+        }
+        if always, hold.always?.grant == .edits, let cwd = sessions[sessionID]?.projectPath,
+           let project = await store.autoApproveProject(forWorkingDirectory: cwd) {
+            if case .control(let stdin, _, _) = hold.channel { stdin.setAcceptsEdits(true, notify: false) }
+            await store.setApprovalMode(.edits, project: project)
+            await approvalModeChanged()
         }
         apply(ClaudeHookEvent.synthetic(kind: .userPromptSubmit, sessionID: sessionID,
                                         cwd: sessions[sessionID]?.projectPath ?? "")) { session, _ in
@@ -1345,6 +1569,31 @@ public actor ClaudeConnector: TaskConnector {
         await publish()
         return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
     }
+
+    /// 项目或会话的审批方式改了：正在跑的那几轮马上跟着变，不等下一条消息。自动批准（`.all`）在 `handleControl` 里现查，不用通知。
+    public func approvalModeChanged() async {
+        for sessionID in controls.keys { await syncAcceptsEdits(sessionID) }
+    }
+
+    /// 起进程那几秒里改的也要补上，所以每轮起好之后再对一次。设完再查一遍：两次改动挨着来时，
+    /// 先查到旧值的那次可能后写进去，留着就成了误放行。
+    private func syncAcceptsEdits(_ sessionID: String) async {
+        guard let stdin = controls[sessionID], let cwd = sessions[sessionID]?.projectPath else { return }
+        let taskId = taskId(for: sessionID)
+        let current = { [store] in
+            (edits: await store.approvalMode(taskId: taskId, workingDirectory: cwd) == .edits,
+             asks: await store.sessionApproval(taskId: taskId) == .ask)
+        }
+        var wanted = await current()
+        while true {
+            stdin.setAcceptsEdits(wanted.edits, asks: wanted.asks)
+            let latest = await current()
+            guard latest != wanted else { return }
+            wanted = latest
+        }
+    }
+
+    private static func protocolId(_ sessionID: String) -> String { "\(ConnectorKind.claude.rawValue):\(sessionID)" }
 
     /// 回答已经送不到了的审批 / 提问：手机上不报错，批准与选好的答案改成一条续聊发过去——Claude 从历史里
     /// 看得到要做什么、问了什么；拒绝 / 跳过只收掉卡片（手机那一轮超时已按拒绝回过，电脑上的权限框还开着）。
@@ -1395,21 +1644,105 @@ public actor ClaudeConnector: TaskConnector {
 
     public func interrupt(taskId: String) async throws -> ConnectorOutcome {
         let sessionID = try nativeID(taskId)
-        guard let process = ownProcesses[sessionID], process.isRunning else {
-            // 桌面上用户自己开的会话不是我们的子进程，发不了信号。
-            throw ConnectorError("这个会话是在电脑上启动的，只能在电脑上中断")
+        startReclaiming()
+        if store.processes.hasLeftover(running: Self.protocolId(sessionID)) {
+            // 上次留下的：开始时已经在停了；还在就再试一轮。
+            Task { await stopLeftovers() }
+            return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
         }
-        PlatformProcess.interrupt(process.processIdentifier)
+        guard isOwnTurn(sessionID) else {
+            // 桌面上用户自己开的会话不是我们的子进程，发不了信号。
+            guard let session = sessions[sessionID], !session.isMidTurn, session.pendingRequest == nil else {
+                throw ConnectorError("这个会话是在电脑上启动的，只能在电脑上中断")
+            }
+            // 已经停着：晚一步点到的停止、重试的中断都算成功。
+            return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
+        }
+        // 进程自己刚退出，收尾在路上：让它照实写成完成或失败。
+        if let process = ownProcesses[sessionID], !process.isRunning {
+            queued.removeValue(forKey: sessionID)
+            return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
+        }
+        // 状态留在运行中，等进程真的退出（`finish`）才记 interrupted：早一步说停了，别人会以为目录已经空出来。
+        stopping.insert(sessionID)
+        // 正在起、连进程都还没有的，`run` 起之前会看到上面这个标记。
+        if let process = ownProcesses[sessionID] ?? startingProcesses[sessionID] {
+            let timing = stopTiming
+            // 还没起好的没有东西要收尾，直接 SIGTERM。
+            let running = ownProcesses[sessionID] != nil
+            Task {
+                if await !PlatformProcess.stop(process, interrupting: running, timing: timing) {
+                    Self.log.error("claude pid=\(process.processIdentifier, privacy: .public) 停不下来")
+                }
+            }
+        }
         // 中断就是不要了：排在后面的续聊一并作废，不在这一轮退出后又自己跑起来。
         queued.removeValue(forKey: sessionID)
-        if let session = sessions[sessionID] { releaseHold(for: session) }
-        apply(ClaudeHookEvent.synthetic(kind: .stop, sessionID: sessionID,
-                                        cwd: sessions[sessionID]?.projectPath ?? "")) { session, _ in
-            session.status = .interrupted
-            session.pendingRequest = nil
+        if let session = sessions[sessionID], session.pendingRequest != nil {
+            releaseHold(for: session)
+            _ = settle(session.pendingRequest?.id ?? "")
+            await publish()
         }
-        await publish()
         return ConnectorOutcome(taskId: sessionID, retainsLiveOwnership: true)
+    }
+
+    public func waitUntilStopped(taskId: String, timeout: Duration) async -> Bool {
+        guard let sessionID = try? nativeID(taskId) else { return true }
+        let deadline = ContinuousClock.now + timeout
+        // 看登记：进程退出、输出读完、状态写好（`finish`）才摘。分支时旧 id 随 `resume` 返回就放开，由新 id 接着。
+        while isOwnTurn(sessionID) || store.processes.hasLeftover(running: Self.protocolId(sessionID)) {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
+    }
+
+    /// BotBus 上次崩了或被强退时，起过的 claude 已经拿到提示词，多半还在改文件：认得出的先结束掉。
+    /// 连接器一启动就开始，新建与续聊等它做完；停不掉的不让每条命令都等一遍，只挡它自己那条会话。
+    private func startReclaiming() {
+        guard leftoverCleanup == nil else { return }
+        leftoverCleanup = Task { await stopLeftovers() }
+    }
+
+    private func reclaimLeftovers() async {
+        startReclaiming()
+        await leftoverCleanup?.value
+    }
+
+    private func stopLeftovers() async {
+        let ledger = store.processes
+        let entries = ledger.leftovers(of: .claude)
+        guard !entries.isEmpty else { return }
+        let timing = stopTiming
+        // 清掉一个就叫醒一次：等它的人不必陪着难停的那个一起等。
+        let forget: @Sendable (ProcessLedger.Entry) async -> Void = { [store] entry in
+            ledger.forget(entry)
+            await store.notifyLocalChange()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for entry in entries {
+                group.addTask {
+                    if await PlatformProcess.stop(leftover: entry.process, timing: timing) {
+                        await forget(entry)
+                        return
+                    }
+                    Self.log.error("上次留下的 claude pid=\(entry.process.pid, privacy: .public) 停不下来")
+                    // 不挡着别的会话，只等它哪天自己退出。
+                    Task {
+                        while PlatformProcess.identity(of: entry.process.pid) == entry.process {
+                            try? await Task.sleep(for: .seconds(1))
+                        }
+                        await forget(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 测试用：把起会话与停进程的时限换短。
+    func setTimeouts(sessionID limit: TimeInterval? = nil, stop timing: PlatformProcess.StopTiming? = nil) {
+        if let limit { sessionIDLimit = limit }
+        if let timing { stopTiming = timing }
     }
 
     /// 协议 3.8：删除原生 transcript 后交还内存状态，不触碰项目文件。
@@ -1422,6 +1755,30 @@ public actor ClaudeConnector: TaskConnector {
         try ClaudeMessageReader.deleteTranscript(sessionID: id, in: paths.projectsDirectory)
         await discard(taskId: taskId)
     }
+
+    /// 电脑上的对话隔多久都能接着聊：把 7 天窗口之外的会话重新登记进来，续聊才知道回哪个目录 `--resume`。
+    public func restore(_ task: TaskRecord) async throws {
+        let sessionID = try nativeID(task.id)
+        guard sessions[sessionID] == nil else { return }
+        guard !superseded.contains(sessionID) else { throw ConnectorError("这个会话已经删除了") }
+        let directory = task.workingDirectory
+        guard !directory.isEmpty else { throw ConnectorError("找不到这个会话原来的项目目录") }
+        var session = makeSession(id: sessionID, projectPath: directory, origin: .desktop)
+        if !task.title.isEmpty {
+            session.title = task.title
+            session.titleSource = .prompt
+        }
+        session.status = .idle
+        session.lastMessage = task.lastMessage
+        session.model = task.model.flatMap { displayModel($0) }
+        session.startedAt = task.startedAt
+        session.updatedAt = task.updatedAt
+        sessions[sessionID] = session
+        await publish(notify: false)
+    }
+
+    /// Claude 没有只读观察者：空闲的会话也由本连接器独占。
+    public nonisolated var keepsOwnershipOfIdleTasks: Bool { true }
 
     /// 协议 3.4：合并并结束后只忘掉会话，transcript 留在磁盘上。
     /// 也用于删除后的清理：审批放掉、排队续聊作废，后续桌面 hook 不重建或挂起审批。
@@ -1472,17 +1829,79 @@ public actor ClaudeConnector: TaskConnector {
     /// `model` / `effort`（协议 3.2）的值已由 `resolve` 限定在 `ClaudeModels` 里，不会以 `-` 开头。
     /// `name`（只在新建时给，见 `sessionName`）写成一个 `--name=…`：名字来自用户的话，可能以 `-` 开头，
     /// 分成两个参数会被当成别的选项。
-    static func arguments(resuming sessionID: String?, injection: AgentToolsInjection?,
-                          model: String? = nil, effort: String? = nil, name: String? = nil) -> [String] {
+    /// `acceptsEdits`：这个会话自动改文件（`ApprovalMode.edits`），交给 Claude Code 自己的同名模式判断。
+    /// `own`：会话自己定的审批方式。定了每次询问就明说——用户自己的配置可能是从不询问；`default` 在新版的 `--help`
+    /// 里改叫 `manual`，两个名字都收，老版本只认 `default`。没定的与 `.all` 一个参数都不加。
+    static func arguments(resuming sessionID: String?, newID: String? = nil, injection: AgentToolsInjection?, profile: SessionProfile? = nil,
+                          acceptsEdits: Bool = false, own: ApprovalMode? = nil, guardsSettings: Bool = false,
+                          model: String? = nil, effort: String? = nil, name: String? = nil,
+                          partialMessages: Bool = false) -> [String] {
         var arguments = ["-p"]
         if let sessionID { arguments += ["--resume", sessionID] }
+        if let newID { arguments += ["--session-id", newID] }
         if let model { arguments += ["--model", model] }
         if let effort { arguments += ["--effort", effort] }
+        if acceptsEdits { arguments += ["--permission-mode", "acceptEdits"] }
+        else if own == .ask { arguments += ["--permission-mode", "default"] }
+        if own == .edits, guardsSettings { arguments += ["--settings", ProjectBounds.claudeSettings] }
         if let name { arguments.append("--name=\(name)") }
-        if let injection { arguments += injection.claudeArguments() }
+        arguments += AgentToolsInjection.claudeArguments(injection, profile: profile)
         arguments += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio",
                       "--output-format", "stream-json", "--verbose"]
+        if partialMessages { arguments.append(partialMessagesFlag) }
         return arguments
+    }
+
+    static let partialMessagesFlag = "--include-partial-messages"
+    private var wantsPartialMessages: Bool { progress != nil && supportsPartialMessages }
+
+    /// 一轮跑着的时候，隔多久更新一次 `updatedAt`。手机靠它变了才重拉对话记录，而 BotBus 自己起的一轮中间
+    /// 除了审批没有别的变化；每次更新要经 Relay 发一帧，所以不能跟着增量走。
+    static let outputTouchInterval: TimeInterval = 3
+
+    /// 逐字输出直接写进 `progress`（同步、保序）；更新时间节流后再回到 actor。
+    private func outputHandler() -> @Sendable (String, StreamJSONReader.Output) -> Void {
+        let hub = progress
+        let throttle = Throttle(interval: Self.outputTouchInterval)
+        return { [weak self] sessionID, output in
+            let taskId = "\(ConnectorKind.claude.rawValue):\(sessionID)"
+            switch output {
+            case .delta(let item, let text): hub?.append(taskId, item: item, delta: text)
+            case .message(let item, let messageID, let text): hub?.finish(taskId, item: item, messageId: messageID, text: text)
+            case .activity: break
+            }
+            guard throttle.allows(Date()) else { return }
+            Task { await self?.touch(sessionID) }
+        }
+    }
+
+    private func touch(_ sessionID: String) async {
+        guard var session = sessions[sessionID], session.status == .running else { return }
+        let current = ProtocolJSON.timestamp(now())
+        guard current > session.updatedAt else { return }
+        session.updatedAt = current
+        sessions[sessionID] = session
+        await publish()
+    }
+
+    /// 从第一次算起，每 `interval` 秒最多放行一次；第一次不放行——一轮刚开始时状态本来就刚推过。
+    private final class Throttle: @unchecked Sendable {
+        private let lock = NSLock()
+        private let interval: TimeInterval
+        private var last: Date?
+        init(interval: TimeInterval) { self.interval = interval }
+
+        func allows(_ current: Date) -> Bool {
+            lock.withLock {
+                guard let last else {
+                    self.last = current
+                    return false
+                }
+                guard current.timeIntervalSince(last) >= interval else { return false }
+                self.last = current
+                return true
+            }
+        }
     }
 
     /// 这一轮写进 stdin 的 user 消息。图在这里一次读进内存：读不到要在起进程之前就报错，而不是让 claude 收到半条消息。
@@ -1554,19 +1973,30 @@ public actor ClaudeConnector: TaskConnector {
     /// claude 报空闲且没有后台任务（`StreamJSONReader.onIdle`）或进程退出时关掉。只看 `result` 会关早：
     /// 这一轮在后台开了子代理 / 命令时 `result` 先出来，它们与跑完后 claude 自己接着起的那一轮要审批时，
     /// stdin 已经关了，全报 "Stream closed"。
-    private func run(arguments: [String], workingDirectory: String,
-                     environment extra: [String: String] = [:], stdin: Data) async throws -> Launch {
+    ///
+    /// `identify`：拿到 session id 之后、判断它的第一次审批之前跑一遍，让 store 先知道这条会话的审批方式。
+    /// 审批可能赶在调用方登记会话之前就从 stdout 到，那时按项目判会误放行。
+    ///
+    /// 抛错之前进程一定已经退出：提示词早就写进去了，留着它会接着干活，而调用方以为没起来、会删 worktree 或另起一轮。
+    /// 实在停不下来时错误带 `mayStillBeRunning`。
+    private func run(arguments: [String], workingDirectory: String, environment extra: [String: String] = [:],
+                     stdin: Data, resuming: String? = nil, newID: String? = nil,
+                     identify: @escaping @Sendable (String) async -> Void) async throws -> Launch {
         guard let executable = binary() else {
             throw ConnectorError("本机没找到 claude 可执行文件", diagnosis: .agentNotInstalled)
         }
         if let diagnosis = await directoryProbe.diagnose(workingDirectory) {
             throw ConnectorError.directory(diagnosis, path: workingDirectory)
         }
+        let account: [String: String]
+        do { account = try accountEnvironment() } catch {
+            throw ConnectorError("当前账户的配置目录用不了，请在电脑的 BotBus 设置里换一个账户")
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.environment = Self.environment(adding: Self.streamEnvironment.merging(extra) { _, injected in injected })
+        process.environment = Self.environment(adding: Self.streamEnvironment.merging(account) { $1 }.merging(extra) { $1 })
         process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
         let output = Pipe()
         process.standardOutput = output
@@ -1574,14 +2004,19 @@ public actor ClaudeConnector: TaskConnector {
         process.standardError = FileHandle.nullDevice
         let input = Pipe()
         process.standardInput = input
-        let channel = ClaudeControlChannel(handle: input.fileHandleForWriting)
+        let channel = ClaudeControlChannel(handle: input.fileHandleForWriting,
+                                           permissionMode: arguments.firstIndex(of: "--permission-mode").map { arguments[$0 + 1] })
 
         let sessionID = OneShotContinuation<String>()
         let reader = StreamJSONReader(handle: output.fileHandleForReading)
         reader.onSessionID = { sessionID.resume(returning: $0) }
         reader.onControl = { [weak self] line, id in
-            Task { await self?.handleControl(line, sessionID: id, stdin: channel, workingDirectory: workingDirectory) }
+            Task {
+                if let id { await identify(id) }
+                await self?.handleControl(line, sessionID: id, stdin: channel, workingDirectory: workingDirectory)
+            }
         }
+        reader.onOutput = outputHandler()
         // 这一轮连同后台的事都做完了：关 stdin（EOF），claude 才会退出。
         reader.onIdle = { channel.close() }
         let launched = OneShotContinuation<Void>()
@@ -1589,17 +2024,24 @@ public actor ClaudeConnector: TaskConnector {
             // 一行 init 都没读到就结束了：别让调用方一直等到超时。
             sessionID.resume(throwing: Self.exitedWithoutSessionID)
             Task {
-                try? await launched.value()
+                guard (try? await launched.value()) != nil else { return }
                 await self?.finish(result)
             }
         }
+        let ledger = store.processes
+        let ticket = UUID()
         process.terminationHandler = { _ in
+            ledger.release(ticket)
             channel.close()
             // 收尾等读到 EOF：进程退出时 init / result 可能还在管道里没读，这时收尾会把它们丢掉
             // （没读到 init 还会被当成不认 `--name`，同一句话再跑一遍）。孙进程攥着 stdout 时 EOF 不来，过一会儿就不等了。
             DispatchQueue.global().asyncAfter(deadline: .now() + Self.drainTimeout) { reader.finish() }
         }
 
+        if let resuming, stopping.contains(resuming) {
+            channel.close()
+            throw Self.stoppedBeforeStart
+        }
         do {
             try PlatformProcess.run(process)
         } catch {
@@ -1610,28 +2052,60 @@ public actor ClaudeConnector: TaskConnector {
             try? input.fileHandleForReading.close()
             throw ConnectorError("起不了 claude：\(error.localizedDescription)")
         }
+        // 给提示词之前记：记下之前崩掉的，它没收到提示词，stdin 一断就退了。
+        ledger.record(process, token: ticket, owner: .claude, taskIds: [resuming ?? newID].compactMap { $0.map(Self.protocolId) })
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            ledger.update(ticket)
+        }
         reader.start()
         channel.send(stdin)
+        let starting = resuming ?? "new:\(UUID().uuidString)"
+        startingProcesses[starting] = process
+        // 连接器停掉、又重新开始之后，同一个键可能已经是别的进程了。
+        defer { if startingProcesses[starting] === process { startingProcesses.removeValue(forKey: starting) } }
 
         let id: String
         do {
             id = try await awaitSessionID(sessionID)
         } catch {
             channel.close()
-            // 没有会话可登记：这一轮的 `finish` 照常跑（找不到会话就不管）。
-            launched.resume(returning: ())
+            // 没有会话可登记，`finish` 不跑。
+            launched.resume(throwing: error)
+            guard await PlatformProcess.stop(process, interrupting: false, timing: stopTiming) else {
+                if let resuming { holdUnstoppable(process, sessionID: resuming) }
+                throw ConnectorError("claude 没有回应，也没能结束它", mayStillBeRunning: true,
+                                     runningTaskId: resuming.map(Self.protocolId))
+            }
             throw error
         }
+        ledger.update(ticket, adding: Self.protocolId(id))
+        // 拿到 id 的同时被停了：登记换到这个 id 上，信号已经发过。
+        if let resuming, id != resuming, stopping.remove(resuming) != nil { stopping.insert(id) }
         ownProcesses[id] = process
         controls[id] = channel
+        await registrationGate?()
         return Launch(sessionID: id, gate: launched)
+    }
+
+    /// 杀不掉的进程照旧占着它的会话：不起下一轮，`waitUntilStopped` 也不说停了，再点停止会再试。真退出了才放开。
+    private func holdUnstoppable(_ process: Process, sessionID: String) {
+        ownProcesses[sessionID] = process
+        Task {
+            while process.isRunning { try? await Task.sleep(for: .seconds(1)) }
+            guard ownProcesses[sessionID] === process else { return }
+            ownProcesses.removeValue(forKey: sessionID)
+            stopping.remove(sessionID)
+            await store.notifyLocalChange()
+        }
     }
 
     /// 等 session id，带硬超时。两条路径抢的是同一个 `OneShotContinuation`，
     /// 所以"超时了但 id 随后到了"不会二次 resume。
     private func awaitSessionID(_ box: OneShotContinuation<String>) async throws -> String {
+        let limit = sessionIDLimit
         let timer = Task {
-            try? await Task.sleep(for: .seconds(Self.sessionIDTimeout))
+            try? await Task.sleep(for: .seconds(limit))
             box.resume(throwing: ConnectorError("等 claude 回应超时"))
         }
         defer { timer.cancel() }
@@ -1641,8 +2115,10 @@ public actor ClaudeConnector: TaskConnector {
     /// 后台读完一轮之后的收尾：写最终状态。
     private func finish(_ result: StreamJSONReader.Result) async {
         guard let sessionID = result.sessionID else { return }
+        progress?.endTurn(taskId(for: sessionID))
         // 进程登记先摘：会话可能已经被 `discard` 拿掉（合并并结束和这一轮退出撞上），登记不能跟着留下。
         ownProcesses.removeValue(forKey: sessionID)
+        let stopped = stopping.remove(sessionID) != nil
         if let stdin = controls.removeValue(forKey: sessionID) {
             stdin.close()
             // 进程没了，挂在它 stdin 上的审批送不到了。
@@ -1651,15 +2127,19 @@ public actor ClaudeConnector: TaskConnector {
                 questionHolds.removeValue(forKey: key)
             }
         }
-        guard sessions[sessionID] != nil else { return }
+        guard sessions[sessionID] != nil else {
+            await store.notifyLocalChange()
+            return
+        }
         let next = queued[sessionID]?.first
         if next != nil { queued[sessionID]?.removeFirst() }
         if queued[sessionID]?.isEmpty == true { queued.removeValue(forKey: sessionID) }
         apply(ClaudeHookEvent.synthetic(kind: .stop, sessionID: sessionID,
                                         cwd: sessions[sessionID]?.projectPath ?? "")) { session, _ in
-            // 已经被 interrupt 标过的不要被"进程退出"改回 completed。
-            // 后面还排着续聊：保持 running，不在两轮之间推一条"任务完成"。
-            if session.status != .interrupted, next == nil {
+            // 后面还排着续聊（停止之后又发的）：保持 running，不在两轮之间推一条"任务完成"。
+            if next != nil {} else if stopped || session.status == .interrupted {
+                session.status = .interrupted
+            } else {
                 session.status = result.failed ? .failed : .completed
                 // 只认报错的 result 行的原文；没认出时留着 StopFailure hook 先给的原因（那一轮的 hook 可能先到）。
                 if result.failed, let diagnosis = ClaudeFailure.diagnosis(result.errorText) {
@@ -1678,15 +2158,21 @@ public actor ClaudeConnector: TaskConnector {
                 if newID != sessionID, let rest = queued.removeValue(forKey: sessionID) { queued[newID] = rest }
             } catch {
                 queued.removeValue(forKey: sessionID)
-                apply(ClaudeHookEvent.synthetic(kind: .stop, sessionID: sessionID,
-                                                cwd: sessions[sessionID]?.projectPath ?? "")) { session, _ in
-                    session.status = .failed
-                    session.lastMessage = String(error.localizedDescription.prefix(Self.lastMessageLimit))
-                    session.failureDiagnosis = (error as? any FailureDiagnosing)?.diagnosis
-                }
+                if error as? ConnectorError != Self.stoppedBeforeStart { markFailed(sessionID, error) }
             }
         }
         await publish()
+        // 状态没变时上面什么都不发（Stop hook 早就记成完成了，进程这时才真的退）；等着「停稳」的人也要被叫醒。
+        await store.notifyLocalChange()
+    }
+
+    private func markFailed(_ sessionID: String, _ error: Error) {
+        apply(ClaudeHookEvent.synthetic(kind: .stop, sessionID: sessionID,
+                                        cwd: sessions[sessionID]?.projectPath ?? "")) { session, _ in
+            session.status = .failed
+            session.lastMessage = String(error.localizedDescription.prefix(Self.lastMessageLimit))
+            session.failureDiagnosis = (error as? any FailureDiagnosing)?.diagnosis
+        }
     }
 
 }

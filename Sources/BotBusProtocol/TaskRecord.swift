@@ -37,13 +37,16 @@ public struct PendingRequest: Codable, Hashable, Sendable {
     /// 协议 3.11：`detail` 逐行由哪些话拼的（按行的顺序，`\n` 连接；agent 的原话是 `text`）。
     /// 只在详情里有电脑写的中文时才带；1–`maxDetailPhrases` 句，省略时手机照原样显示 `detail`。
     public var detailPhrases: [RequestPhrase]?
+    /// 协议 3.12：这条审批可以「以后都允许」，以及允许到什么范围。不能时整个键省略。不和 `questions` 一起出现
+    /// （那已经让人选范围了）。由 Agent 的 TaskStore 附加，观察者不感知。
+    public var alwaysAllow: AlwaysAllow?
 
     /// `detailPhrases` 的上限，生产方负责截断。
     public static let maxDetailPhrases = 8
 
     public init(id: String, kind: Kind, summary: String, detail: String? = nil, question: String? = nil,
                 questions: [PendingQuestion]? = nil, summaryPhrase: RequestPhrase? = nil,
-                detailPhrases: [RequestPhrase]? = nil) {
+                detailPhrases: [RequestPhrase]? = nil, alwaysAllow: AlwaysAllow? = nil) {
         self.id = id
         self.kind = kind
         self.summary = summary
@@ -52,6 +55,7 @@ public struct PendingRequest: Codable, Hashable, Sendable {
         self.questions = questions
         self.summaryPhrase = summaryPhrase
         self.detailPhrases = detailPhrases
+        self.alwaysAllow = alwaysAllow
     }
 }
 
@@ -133,12 +137,19 @@ public struct TaskRecord: Codable, Hashable, Sendable, Identifiable {
     public var model: String?
     /// 协议 3.2：下一轮的思考强度，电脑知道时才有；省略不代表"不思考"，只是不知道（按模型默认）。
     public var effort: String?
-    /// 协议 3.3：这条会话所在的项目开了「自动批准」（同 `Project.autoApprove`）。只写 true，没开时整个键省略；
-    /// 由 Agent 的 TaskStore 按 `projectPath` 附加，连接器与观察者不感知。
+    /// 协议 3.3：这条会话此刻实际生效的是「自动批准」。会话有自己的审批方式时以会话为准，优先于项目；
+    /// 没有时就是 `projectPath` 的设置，所以可以和 `Project.autoApprove` 不同。只写 true，没生效时整个键省略；
+    /// 由 Agent 的 TaskStore 附加，连接器与观察者不感知。
     public var autoApprove: Bool?
     /// 协议 3.7：电脑对这次失败的诊断，只在 `status = failed` 时出现。连接器认出原因时带上，
     /// 或由 Agent 的 TaskStore 在失败后探测工作目录得到（见 `DirectoryProbe`）。
     public var diagnosis: FailureDiagnosis?
+    /// 协议 3.12：这条会话此刻实际生效的是「自动修改文件」，会话与项目谁优先同 `autoApprove`。只写 true，和它互斥；
+    /// 由 Agent 的 TaskStore 附加，连接器与观察者不感知。
+    public var autoEdit: Bool?
+    /// 协议 3.12：这是一条 BotBus 对话——从手机或电脑上的 BotBus 开的，或在 BotBus 里续聊过。只写 true。
+    /// 手机把它们排在前面，别处开的（终端、IDE）折叠到「其他会话」。由 Agent 的 TaskStore 按本机索引附加。
+    public var conversation: Bool?
 
     /// 协议规定的单任务产物上限。
     public static let maxArtifacts = 10
@@ -149,7 +160,8 @@ public struct TaskRecord: Codable, Hashable, Sendable, Identifiable {
                 startedAt: String, updatedAt: String, artifacts: [Artifact]? = nil, outsideProject: Bool? = nil,
                 worktreePath: String? = nil, systemPermission: SystemPermissionNotice? = nil,
                 connectorId: String? = nil, model: String? = nil, effort: String? = nil,
-                autoApprove: Bool? = nil, diagnosis: FailureDiagnosis? = nil) {
+                autoApprove: Bool? = nil, diagnosis: FailureDiagnosis? = nil,
+                autoEdit: Bool? = nil, conversation: Bool? = nil) {
         self.id = id
         self.agentId = agentId
         self.source = source
@@ -172,6 +184,8 @@ public struct TaskRecord: Codable, Hashable, Sendable, Identifiable {
         self.effort = effort
         self.autoApprove = autoApprove
         self.diagnosis = diagnosis
+        self.autoEdit = autoEdit
+        self.conversation = conversation
     }
 
     /// 会话实际的工作目录：在 worktree 里时是 worktree，否则就是项目路径。
@@ -185,7 +199,7 @@ public struct TaskRecord: Codable, Hashable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, agentId, source, title, projectPath, projectName, status, lastMessage, pendingRequest, origin
         case controllable, startedAt, updatedAt, artifacts, outsideProject, worktreePath, systemPermission, connectorId
-        case model, effort, autoApprove, diagnosis
+        case model, effort, autoApprove, diagnosis, autoEdit, conversation
     }
 
     /// 字段照旧由合成的编码写出（nil 整键省略）；解码多一道校验：`connectorId` 只跟 `source = acp` 一起出现。
@@ -213,6 +227,8 @@ public struct TaskRecord: Codable, Hashable, Sendable, Identifiable {
         effort = try container.decodeIfPresent(String.self, forKey: .effort)
         autoApprove = try container.decodeIfPresent(Bool.self, forKey: .autoApprove)
         diagnosis = try container.decodeIfPresent(FailureDiagnosis.self, forKey: .diagnosis)
+        autoEdit = try container.decodeIfPresent(Bool.self, forKey: .autoEdit)
+        conversation = try container.decodeIfPresent(Bool.self, forKey: .conversation)
         if let model, !ModelOption.isValidId(model) {
             throw DecodingError.dataCorruptedError(forKey: .model, in: container, debugDescription: "invalid model id")
         }

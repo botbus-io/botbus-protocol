@@ -50,6 +50,10 @@ public actor TaskStore {
     public static var defaultPhoneTasksURL: URL {
         LocalHookServer.defaultSupportDirectory.appendingPathComponent("phone-tasks.json")
     }
+    /// BotBus 对话的索引和 `phone-tasks.json` 放在一起，见 `ConversationArchive`。
+    public static func conversationsURL(besides phoneTasksURL: URL) -> URL {
+        phoneTasksURL.deletingLastPathComponent().appendingPathComponent("conversations.json")
+    }
     /// app 用的「合并并结束后隐藏的会话」持久化位置，见 `HiddenTaskArchive`。
     public static var defaultHiddenTasksURL: URL {
         LocalHookServer.defaultSupportDirectory.appendingPathComponent("hidden-tasks.json")
@@ -98,6 +102,8 @@ public actor TaskStore {
     /// `releaseLive` 之后的交接宽限期，见 `liveHandoffGrace`。
     private var handoffDeadlines: [String: Date] = [:]
     private var eventContinuation: AsyncStream<Event>.Continuation?
+    /// 本机的订阅者（桌面对话页），与上面 Relay 那一条互不相干，见 `localChanges()`。
+    private var localSubscribers: [UUID: AsyncStream<Void>.Continuation] = [:]
     /// 订阅代际：老流终止时拿它认领自己，避免把新订阅者的出口一并清掉。
     private var eventSubscription = 0
     private let now: @Sendable () -> Date
@@ -152,6 +158,16 @@ public actor TaskStore {
     private var phoneStarted: [String: String] = [:]
     private let phoneTasksURL: URL?
     private var pendingPhoneTasksSave: Task<Void, Never>?
+    /// BotBus 对话的索引；nil = 不记（测试默认）。加锁的 class，分发器与桌面对话页直接用，不必穿过本 actor。
+    public nonisolated let conversations: ConversationArchive?
+    /// 正在跑的 agent 子进程的账，和 `conversations.json` 放一起；没有索引文件（测试）就只在内存里。
+    public nonisolated let processes: ProcessLedger
+    /// 正在执行的桌面命令条数。连接器起会话时先以 `.watch` 写进来、之后分发器才知道 id，所以这期间新冒出来的
+    /// 先记在 `undecidedStarts`，命令返回后再定是谁发起的——否则桌面开的会话会被当成「手机发起」。
+    private var desktopStarts = 0
+    private var undecidedStarts: Set<String> = []
+    /// 没有索引时（或索引还没记下时）认桌面发起的会话。
+    private var desktopStarted: Set<String> = []
 
     /// 手机「合并并结束」后隐藏的会话（协议 3.4）：任务 id → 隐藏的时间。`apply` 一律丢掉它们。
     private var hidden: [String: String] = [:]
@@ -168,16 +184,49 @@ public actor TaskStore {
     /// 宿主平台与能力（协议 3.5），见 `HostIdentity`。
     private let host: HostIdentity
 
-    /// 开了「自动批准」的项目路径（协议 3.3，盖章后的 `projectPath`：worktree 记主仓库）。和产物一样在
+    /// 审批方式和 `defaultApproval` 不同的项目（协议 3.3，键是盖章后的 `projectPath`：worktree 记主仓库）。和产物一样在
     /// `stamped(_:)` 与 `mergedProjects()` 里打到外发的任务与项目上，连接器与观察者不感知；
     /// 连接器遇到审批时经 `autoApproves(taskId:workingDirectory:)` 来问。改了立刻落盘，重启后仍在。
-    private var autoApproveProjects: Set<String> = []
+    private var projectModes: [String: ApprovalMode] = [:]
+    /// 没选过审批方式的项目、以及「不在项目中」的会话用哪一档。
+    public nonisolated let defaultApproval: ApprovalMode
+    /// 挂着的审批能「以后都允许」到什么范围，按请求 id；只留最近的 `maxApprovalGrants` 条。
+    private var approvalGrants: [(requestId: String, grant: ApprovalGrant)] = []
+    /// 宿主自己挂的审批，按任务排队，见 `raiseHostRequest`。
+    private var hostRequests: [String: [HostRequest]] = [:]
+    private static let maxApprovalGrants = 64
     private let autoApproveURL: URL?
+
+    /// 挂在项目上的看板（协议 3.13），键是盖章后的项目路径，见 `setProjectBoards(_:)`。
+    private var projectBoards: [String: ProjectBoard] = [:]
+    /// 分发器装了看板操作的处理闭包没有，见 `CommandDispatcher.setTeamActions(_:)`。
+    private var acceptsTeamActions = false
+
+    /// 续聊时按任务 id 要会话设定的来源，见 `setSessionProfiles(_:)`。
+    private var sessionProfiles: (any SessionProfileProviding)?
+    /// 带设定的会话，键是这段对话最早的那个 id（`sessionKey`）：分支出来的新 session 与原来那条共用一份。
+    private var sessionSettings: [String: SessionSettings] = [:]
+    /// 分支出来的会话 → 它的各级前身，近的在前。重启后从 `ConversationRecord.branchedFrom` 认回来。
+    private var sessionAncestors: [String: [String]] = [:]
+    /// provider 说「可能是我的，但现在读不出来」的会话（键同 `sessionSettings`）：记着的放权没人能证实还作数，
+    /// 先按每次询问。只影响生效的那一档，记着的不改。
+    private var unverifiedSessions: Set<String> = []
+    /// 放权改过几次：等 provider 期间改过的，以改的为准。
+    private var sessionApprovalRevision = 0
+    private var sessionApprovalObserver: (@Sendable () async -> Void)?
+
+    private struct SessionSettings {
+        /// 这条会话自己的审批方式，优先于项目的；nil = 跟随项目。
+        var mode: ApprovalMode?
+        /// 新建时随命令来的那份。provider 要等回执才知道新会话的 id，在它认得之前先用这份。
+        var startProfile: SessionProfile?
+    }
 
     /// - Parameters:
     ///   - artifactsURL: 产物持久化文件；nil = 只在内存里（测试默认）。app 传 `defaultArtifactsURL`。
     ///   - autoApproveURL: 自动批准的项目设置；nil = 只在内存里（测试默认）。app 传 `defaultAutoApproveURL`。
     ///   - hiddenTasksURL: 隐藏会话的持久化文件；nil = 只在内存里。app 传 `defaultHiddenTasksURL`。
+    ///   - conversations: BotBus 对话的索引；nil = 不记。
     ///   - supportsWorktrees: 分发器装了 `WorktreeManaging` 时传 true，快照的 `AgentInfo.worktrees` 随之为 true。
     ///   - supportsWorkspace: 宿主建了工作区服务时传 true，快照的 `AgentInfo.workspace` 随之为 true。
     ///   - supportsConnectorRestart: 分发器装了 `ConnectorRestarting` 时传 true，快照的 `AgentInfo.canRestartConnectors` 随之为 true。
@@ -192,7 +241,9 @@ public actor TaskStore {
                 artifactsURL: URL? = nil,
                 phoneTasksURL: URL? = nil,
                 autoApproveURL: URL? = nil,
+                defaultApproval: ApprovalMode = .ask,
                 hiddenTasksURL: URL? = nil,
+                conversations: ConversationArchive? = nil,
                 supportsWorktrees: Bool = false,
                 supportsWorkspace: Bool = false,
                 supportsConnectorRestart: Bool = false,
@@ -214,6 +265,9 @@ public actor TaskStore {
         self.phoneTasksURL = phoneTasksURL
         self.autoApproveURL = autoApproveURL
         self.hiddenTasksURL = hiddenTasksURL
+        self.conversations = conversations
+        self.processes = ProcessLedger(url: conversations?.url?.deletingLastPathComponent()
+            .appendingPathComponent("agent-processes.json"))
         self.projectDismissalsURL = hiddenTasksURL?.deletingLastPathComponent().appendingPathComponent("removed-projects.json")
         if let url = self.projectDismissalsURL, let data = try? Data(contentsOf: url),
            let saved = try? ProtocolJSON.decoder().decode(ListDismissals.self, from: data) {
@@ -237,8 +291,15 @@ public actor TaskStore {
             self.phoneStarted = PhoneTaskArchive.trimmed(PhoneTaskArchive.load(from: phoneTasksURL),
                                                          limit: Self.maxPhoneStartedTasks)
         }
+        // 读不出谁选过「每次询问」时一律每次询问，不能替人放开。
+        let standard = autoApproveURL.map(AutoApproveArchive.isUnreadable) == true ? .ask : defaultApproval
+        self.defaultApproval = standard
         if let autoApproveURL {
-            self.autoApproveProjects = Set(AutoApproveArchive.load(from: autoApproveURL).map(PlatformPath.canonical))
+            // 同一个项目写在几组里（手改过文件）时取最严的：后写的盖掉前面的。
+            for path in AutoApproveArchive.load(from: autoApproveURL) { projectModes[PlatformPath.canonical(path)] = .all }
+            for path in AutoApproveArchive.loadEdits(from: autoApproveURL) { projectModes[PlatformPath.canonical(path)] = .edits }
+            for path in AutoApproveArchive.loadAsks(from: autoApproveURL) { projectModes[PlatformPath.canonical(path)] = .ask }
+            projectModes = projectModes.filter { $0.value != standard }
         }
         if let hiddenTasksURL {
             self.hidden = HiddenTaskArchive.trimmed(HiddenTaskArchive.load(from: hiddenTasksURL))
@@ -261,6 +322,7 @@ public actor TaskStore {
         botbusTurns.removeAll()
         tasks = tasks.mapValues { stamped($0) }
         projectsBySource = projectsBySource.mapValues { $0.map { stamped($0) } }
+        notifyLocal()
     }
 
     /// app 在配对/诊断开关/退出时装配或移除检查器。换配置会使在途结果失效，避免旧配对的截图外发。
@@ -307,6 +369,44 @@ public actor TaskStore {
         return events
     }
 
+    // MARK: - 项目上的看板（协议 3.13）
+
+    /// 挂在某个项目上的看板。`board` 已经截短过（`TeamBoard.fitted`），这里只管带上，不编码、不改内容。
+    public struct ProjectBoard: Hashable, Sendable {
+        /// 盖章后的项目路径：worktree 用主仓库的。
+        public var path: String
+        /// 没有连接器报过这个项目时，拿它当 `Project.lastUsedAt`。
+        public var lastUsedAt: String
+        public var board: TeamBoard
+
+        public init(path: String, lastUsedAt: String, board: TeamBoard) {
+            self.path = path
+            self.lastUsedAt = lastUsedAt
+            self.board = board
+        }
+    }
+
+    /// 整份换掉。外发快照会因此改变时立即发一份（不走 `lastUsedAt` 的节流），没变就什么都不发。
+    @discardableResult
+    public func setProjectBoards(_ boards: [ProjectBoard]) -> [Event] {
+        let before = mergedProjects()
+        projectBoards = Dictionary(boards.map { (PlatformPath.canonical($0.path), $0) }, uniquingKeysWith: { first, _ in first })
+        guard mergedProjects() != before else { return [] }
+        let events = [Event.snapshot(snapshot())]
+        publish(events)
+        return events
+    }
+
+    /// 只由分发器调用：报给手机的能力和真正收不收命令是同一件事。
+    func setAcceptsTeamActions(_ accepts: Bool) {
+        guard acceptsTeamActions != accepts else { return }
+        acceptsTeamActions = accepts
+        // 一个看板都没有时快照里本来就没有这个键，没有东西可更新。
+        if Self.hasBoard(mergedProjects()) { publish([.snapshot(snapshot())]) }
+    }
+
+    private static func hasBoard(_ projects: [Project]) -> Bool { projects.contains { $0.board != nil } }
+
     private func snapshotKey() -> ([TaskRecord], [Project]) { (visibleTasks(), mergedProjects()) }
 
     /// 手机新建项目时的存放目录（协议 2.6），随快照的 `AgentInfo.projectsRoot` 报给手机。nil = 不接受新建项目。
@@ -339,30 +439,263 @@ public actor TaskStore {
     /// 项目只随快照更新，任务上的 `autoApprove` 也一并带过去。值没变时什么都不做。
     @discardableResult
     public func setAutoApprove(_ enabled: Bool, project: String) -> [Event] {
+        setApprovalMode(enabled ? .all : .ask, project: project)
+    }
+
+    /// 一个项目的审批方式（`project` 是盖章后的 `projectPath`）。手机改审批方式也走这里；3.11 及更早的手机只有两档，
+    /// 它说「逐条确认」就是逐条确认，不会退回「只自动改文件」。
+    @discardableResult
+    public func setApprovalMode(_ mode: ApprovalMode, project: String) -> [Event] {
         let project = PlatformPath.canonical(project)
-        guard !project.isEmpty, autoApproveProjects.contains(project) != enabled else { return [] }
-        if enabled { autoApproveProjects.insert(project) } else { autoApproveProjects.remove(project) }
-        if let autoApproveURL { AutoApproveArchive.save(autoApproveProjects, to: autoApproveURL) }
+        guard !project.isEmpty, approvalMode(project: project) != mode else { return [] }
+        projectModes[project] = mode == defaultApproval ? nil : mode
+        if let autoApproveURL {
+            func chosen(_ mode: ApprovalMode) -> Set<String> { Set(projectModes.filter { $0.value == mode }.keys) }
+            AutoApproveArchive.save(chosen(.all), edits: chosen(.edits), asks: chosen(.ask), to: autoApproveURL)
+        }
         tasks = tasks.mapValues { stamped($0) }
         let events = [Event.snapshot(snapshot())]
         publish(events)
         return events
     }
 
-    /// 这个项目开着自动批准没有。Mac 菜单与测试用；连接器用 `autoApproves(taskId:workingDirectory:)`。
-    public func isAutoApproveEnabled(project: String) -> Bool {
-        autoApproveProjects.contains(PlatformPath.canonical(project))
+    public func approvalMode(project: String) -> ApprovalMode {
+        projectModes[PlatformPath.canonical(project)] ?? defaultApproval
     }
 
-    /// 连接器遇到审批时问：这个任务所在的项目开着自动批准没有。store 里有这个任务就看它盖过章的 `autoApprove`；
-    /// 还没有（新任务的第一轮，连接器还没 upsert）就按工作目录归到项目再查。
-    /// 只回答"项目开没开"，是不是手机驱动的轮次由连接器自己判断。
-    public func autoApproves(taskId: String, workingDirectory: String?) -> Bool {
-        if let task = tasks[taskId] { return task.autoApprove == true }
-        guard let workingDirectory, let project = autoApproveProject(forWorkingDirectory: workingDirectory) else {
-            return false
+    /// 在这个目录里起一轮时用哪种审批方式；「不在项目中」没有地方记，一律用默认的。
+    public func approvalMode(forWorkingDirectory path: String) -> ApprovalMode {
+        autoApproveProject(forWorkingDirectory: path).map(approvalMode(project:)) ?? defaultApproval
+    }
+
+    /// 和默认不一样的项目，给电脑上的对话页。
+    public var approvalModes: [String: ApprovalMode] { projectModes }
+
+    /// 连接器挂审批时（在 upsert 之前）说明它能「以后都允许」到什么范围；nil = 不能。
+    public func setApprovalGrant(_ grant: ApprovalGrant?, requestId: String) {
+        approvalGrants.removeAll { $0.requestId == requestId }
+        guard let grant else { return }
+        approvalGrants.append((requestId, grant))
+        if approvalGrants.count > Self.maxApprovalGrants { approvalGrants.removeFirst() }
+    }
+
+    public func approvalGrant(requestId: String) -> ApprovalGrant? {
+        approvalGrants.last { $0.requestId == requestId }?.grant
+    }
+
+    // MARK: - 宿主自己挂的审批
+
+    /// 宿主审批的结果。`cancelled` = 没人回答，这一轮就结束了或任务没了。
+    public enum HostDecision: Sendable, Equatable {
+        case allow, allowAlways, deny, cancelled
+    }
+
+    private struct HostRequest {
+        var request: PendingRequest
+        var resolve: @Sendable (HostDecision) -> Void
+    }
+
+    /// 宿主审批的请求 id 前缀，用它和连接器挂的分开。
+    public static let hostRequestPrefix = "botbus-host."
+
+    /// 宿主在 agent 调工具的途中要人点头（例如读取登录凭证）时，在这条正在跑的任务上盖一条审批：
+    /// 手机与电脑看到的和连接器挂的一样。只在盖章时叠上去，连接器照旧以为任务在跑；它自己也挂着审批时先等它的。
+    /// `resolve` 恰好调一次。任务不在跑时不挂，返回 false（也不调 `resolve`）。
+    public func raiseHostRequest(_ request: PendingRequest, taskId: String, grant: ApprovalGrant? = nil,
+                                 resolve: @escaping @Sendable (HostDecision) -> Void) -> Bool {
+        precondition(request.id.hasPrefix(Self.hostRequestPrefix))
+        guard let task = tasks[taskId], [.running, .waitingApproval, .waitingInput].contains(task.status),
+              isEnabled(task) else { return false }
+        setApprovalGrant(grant, requestId: request.id)
+        hostRequests[taskId, default: []].append(HostRequest(request: request, resolve: resolve))
+        publish(apply(task, notifyAllowed: true))
+        return true
+    }
+
+    /// 用户回答了宿主挂的审批。已经处理过或不认得的返回 false。
+    func resolveHostRequest(taskId: String, requestId: String, decision: HostDecision) -> Bool {
+        guard let index = hostRequests[taskId]?.firstIndex(where: { $0.request.id == requestId }),
+              let entry = hostRequests[taskId]?.remove(at: index) else { return false }
+        if hostRequests[taskId]?.isEmpty == true { hostRequests[taskId] = nil }
+        setApprovalGrant(nil, requestId: requestId)
+        if let task = tasks[taskId] { publish(apply(task, notifyAllowed: true)) }
+        entry.resolve(decision)
+        return true
+    }
+
+    /// 宿主不再等了（问的那一方放弃了）。
+    public func withdrawHostRequest(taskId: String, requestId: String) {
+        _ = resolveHostRequest(taskId: taskId, requestId: requestId, decision: .cancelled)
+    }
+
+    private func cancelHostRequests(_ taskId: String) {
+        for entry in hostRequests.removeValue(forKey: taskId) ?? [] {
+            setApprovalGrant(nil, requestId: entry.request.id)
+            entry.resolve(.cancelled)
         }
-        return autoApproveProjects.contains(project)
+    }
+
+    /// 连接器眼里的状态，叠上宿主挂的审批。连接器会把 store 里的记录读回去改一改再写进来，
+    /// 所以先把上次叠的撤掉；只叠在正在跑的任务上，因此撤掉之后就是 `running`。
+    private func hostOverlay(_ task: TaskRecord) -> (status: TaskStatus, request: PendingRequest?) {
+        var status = task.status
+        var request = task.pendingRequest
+        if request?.id.hasPrefix(Self.hostRequestPrefix) == true {
+            request = nil
+            if status == .waitingApproval { status = .running }
+        }
+        if status == .running, let host = hostRequests[task.id]?.first { return (.waitingApproval, host.request) }
+        return (status, request)
+    }
+
+    /// 这个项目开着自动批准没有。Mac 菜单与测试用；连接器用 `autoApproves(taskId:workingDirectory:)`。
+    public func isAutoApproveEnabled(project: String) -> Bool {
+        approvalMode(project: project) == .all
+    }
+
+    /// 连接器遇到审批时问：这条会话要不要直接放行，见 `approvalMode(taskId:workingDirectory:)`。
+    /// 是不是手机驱动的轮次由连接器自己判断。
+    public func autoApproves(taskId: String, workingDirectory: String?) async -> Bool {
+        await approvalMode(taskId: taskId, workingDirectory: workingDirectory) == .all
+    }
+
+    /// 这条会话此刻实际的审批方式。会话自己定了的优先；没定的看项目：store 里有这个任务就看它盖过章的
+    /// `projectPath`，还没有（新任务的第一轮，连接器还没 upsert）就按工作目录归到项目再查。
+    public func approvalMode(taskId: String, workingDirectory: String?) async -> ApprovalMode {
+        let own = await sessionApproval(taskId: taskId, directory: workingDirectory)
+        if let task = tasks[taskId] {
+            return effectiveApproval(own: own, projectPath: task.projectPath, outside: task.outsideProject == true)
+        }
+        return own ?? workingDirectory.map(approvalMode(forWorkingDirectory:)) ?? defaultApproval
+    }
+
+    /// 放不放行与盖章共用的优先级，免得手机上显示的和实际的走岔：会话自己定的 > 不在项目中一律用默认的 > 项目的设置。
+    private func effectiveApproval(own: ApprovalMode?, projectPath: String, outside: Bool) -> ApprovalMode {
+        own ?? (outside ? defaultApproval : approvalMode(project: projectPath))
+    }
+
+    // MARK: - 会话自己的设定（`SessionProfile`）
+
+    /// 续聊时向谁要会话的设定。宿主在连接器启动之前装上。
+    public func setSessionProfiles(_ provider: (any SessionProfileProviding)?) {
+        sessionProfiles = provider
+    }
+
+    /// 改一条会话的审批方式，正在跑的那一轮立即跟着变；nil = 回到项目的设置。对分支出来的后续会话同样有效。
+    public func setSessionApproval(_ mode: ApprovalMode?, taskId: String) async {
+        sessionApprovalRevision += 1
+        setSessionMode(mode, taskId: taskId)
+        await sessionApprovalObserver?()
+    }
+
+    /// 这条会话自己的审批方式；nil = 跟随项目。没见过的会话（重启之后）先问一次 provider，没能证实的每次都再问。
+    public func sessionApproval(taskId: String) async -> ApprovalMode? {
+        await sessionApproval(taskId: taskId, directory: nil)
+    }
+
+    private func sessionApproval(taskId: String, directory: String?) async -> ApprovalMode? {
+        let key = sessionKey(taskId)
+        if sessionSettings[key] == nil || unverifiedSessions.contains(key) {
+            _ = await sessionProfile(for: taskId, directory: directory)
+        }
+        return ownMode(taskId)
+    }
+
+    /// 此刻生效的，不问 provider；盖章也用它。
+    private func ownMode(_ taskId: String) -> ApprovalMode? {
+        guard let mode = savedMode(taskId) else { return nil }
+        return unverifiedSessions.contains(sessionKey(taskId)) ? .ask : mode
+    }
+
+    /// 记着的那一档。provider 认不得时（它的文件坏了、记录被裁掉）靠落盘的那份。
+    private func savedMode(_ taskId: String) -> ApprovalMode? {
+        if let settings = sessionSettings[sessionKey(taskId)] { return settings.mode }
+        guard let conversations else { return nil }
+        return ([taskId] + ancestors(of: taskId)).lazy.compactMap { conversations.sessionApproval($0)?.mode }.first
+    }
+
+    /// 连接器每次起进程、重新加载线程之前要这条会话的设定；nil = 普通会话。顺带把它的审批方式记下来。
+    ///
+    /// provider 忽然说不认得、或给不出审批方式（配置读不出来之类）时，已经记下的不撤：退回项目的设置可能更宽。
+    /// 交还给项目只有 `setSessionApproval(nil)` 一条路。
+    public func sessionProfile(for taskId: String) async -> SessionProfile? {
+        await sessionProfile(for: taskId, directory: nil)
+    }
+
+    private func sessionProfile(for taskId: String, directory: String?) async -> SessionProfile? {
+        let key = sessionKey(taskId)
+        let revision = sessionApprovalRevision
+        if let sessionProfiles {
+            // provider 可能只认得分支之前的那个 id（手机续聊时分支，它收不到回执）。
+            let ids = [taskId] + ancestors(of: taskId)
+            for id in ids {
+                guard let profile = await sessionProfiles.sessionProfile(for: id) else { continue }
+                sessionSettings[key]?.startProfile = nil
+                setUnverified(false, key: key)
+                if sessionSettings[key] == nil || revision == sessionApprovalRevision {
+                    setSessionMode(profile.approvalMode ?? savedMode(taskId), taskId: taskId)
+                }
+                return profile
+            }
+            // 刚随命令起的会话，设定就在手里，不用谁来证实。
+            var suspected = false
+            if savedMode(taskId) != nil, sessionSettings[key]?.startProfile == nil {
+                let place = tasks[taskId]?.workingDirectory ?? directory ?? conversations?.record(taskId)?.workingDirectory
+                for id in ids where !suspected { suspected = await sessionProfiles.mayOwnSession(id, directory: place) }
+            }
+            setUnverified(suspected, key: key)
+        }
+        return sessionSettings[key]?.startProfile
+    }
+
+    /// 连接器刚知道新会话的 id 时调用，必须早于它的第一次审批判断；能在它跑起来之前就定下 id 的，跑之前就调，
+    /// 返回时审批方式已经落盘。幂等：之后改过的审批方式不会被冲掉。
+    public func beginSession(_ taskId: String, profile: SessionProfile?) {
+        guard let profile, sessionSettings[taskId] == nil else { return }
+        sessionSettings[taskId] = SessionSettings(startProfile: profile)
+        setSessionMode(profile.approvalMode, taskId: taskId)
+    }
+
+    /// 续聊分支出了新 session：设定跟过去。同样必须早于新 session 的第一次审批判断；幂等。
+    public func continueSession(_ taskId: String, from previous: String) {
+        guard taskId != previous, sessionAncestors[taskId] == nil else { return }
+        let lineage = [previous] + ancestors(of: previous)
+        guard !lineage.contains(taskId) else { return }
+        let own = savedMode(previous)
+        sessionAncestors[taskId] = lineage
+        if let own { conversations?.setSessionApproval(own, ids: lineage.reversed() + [taskId]) }
+        // 索引也在这里改：排队的续聊轮到时分支，不经过分发器。
+        conversations?.branch(from: previous, to: taskId)
+        publish(restamp(taskId))
+    }
+
+    /// 会话的审批方式改了要告诉谁（分发器转给各连接器的 `approvalModeChanged()`）。
+    func setSessionApprovalObserver(_ observer: @escaping @Sendable () async -> Void) {
+        sessionApprovalObserver = observer
+    }
+
+    private func ancestors(of taskId: String) -> [String] {
+        sessionAncestors[taskId] ?? conversations?.record(taskId)?.branchedFrom
+            ?? conversations?.sessionApproval(taskId)?.ancestors ?? []
+    }
+
+    private func sessionKey(_ taskId: String) -> String { ancestors(of: taskId).last ?? taskId }
+
+    private func setSessionMode(_ mode: ApprovalMode?, taskId: String) {
+        let key = sessionKey(taskId)
+        sessionSettings[key, default: SessionSettings()].mode = mode
+        conversations?.setSessionApproval(mode, ids: ancestors(of: taskId).reversed() + [taskId])
+        restampSession(key)
+    }
+
+    private func setUnverified(_ unverified: Bool, key: String) {
+        guard unverifiedSessions.contains(key) != unverified else { return }
+        if unverified { unverifiedSessions.insert(key) } else { unverifiedSessions.remove(key) }
+        restampSession(key)
+    }
+
+    private func restampSession(_ key: String) {
+        publish(tasks.keys.filter { sessionKey($0) == key }.flatMap(restamp))
     }
 
     // MARK: - 事件流
@@ -384,6 +717,56 @@ public actor TaskStore {
         return stream
     }
 
+    /// 本机订阅：任务、项目或 Agent 有变化时给一个信号，读者再来取 `snapshot()`。可以有任意多个，
+    /// 不影响 `events()` 那一条。合并投递：忙的时候几次变化并成一次，读到的总是最新，不会漏掉最后一次。
+    public func localChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.forgetLocalSubscriber(id) }
+        }
+        localSubscribers[id] = continuation
+        return stream
+    }
+
+    private func forgetLocalSubscriber(_ id: UUID) { localSubscribers[id] = nil }
+
+    private func notifyLocal() {
+        for continuation in localSubscribers.values { continuation.yield(()) }
+    }
+
+    /// 索引（`ConversationArchive`）变了：置顶、已读、又发了一句。只叫醒本机订阅者，不经 Relay。
+    public func notifyLocalChange() { notifyLocal() }
+
+    /// 这几条会话进了索引，或从索引里拿掉了：重新盖章，手机上的 `Task.conversation` 跟着变（协议 3.12）。
+    public func conversationIndexChanged(_ taskIds: [String]) {
+        for taskId in taskIds {
+            guard let task = tasks[taskId] else { continue }
+            let updated = stamped(task)
+            guard updated != task else { continue }
+            tasks[taskId] = updated
+            publish(projectDismissals.hides(updated) ? [] : [.taskUpdated(updated)])
+        }
+        notifyLocal()
+    }
+
+    /// 给一条对话改名（nil = 换回 agent 起的），手机和电脑一起变。只改 BotBus 的索引，不碰 agent 的记录。
+    public func renameConversation(_ taskId: String, to title: String?) {
+        guard let conversations else { return }
+        conversations.rename(taskId, to: title)
+        if let task = tasks[taskId] {
+            var renamed = task
+            // 换回去时用索引里记着的那个；没记过（改名前没进过索引）就等 agent 下次报上来。
+            if let original = conversations.record(taskId)?.title { renamed.title = original }
+            renamed = stamped(renamed)
+            if renamed != task {
+                tasks[taskId] = renamed
+                publish(projectDismissals.hides(renamed) ? [] : [.taskUpdated(renamed)])
+            }
+        }
+        notifyLocal()
+    }
+
     /// 主动推一份全量快照。协议里没有"Connector 可用性变了"这类事件，只能靠快照兜住。
     @discardableResult
     public func broadcastSnapshot() -> [Event] {
@@ -403,11 +786,100 @@ public actor TaskStore {
             deferredProjectSnapshot?.cancel()
             deferredProjectSnapshot = nil
         }
+        // 对话记录是给 Relay 的一次查询结果，不是状态变化；其余的本机一律要知道，哪怕此刻没连着 Relay。
+        if events.contains(where: { $0.kind != .taskMessages }) { notifyLocal() }
         guard let eventContinuation, !events.isEmpty else { return }
         for event in events {
             if event.kind == .taskUpdated, let task = event.task, projectDismissals.hides(task) { continue }
+            if event.kind == .notify, let notify = event.notify {
+                let current = now()
+                if !holdForDesktop(notify, endedAt: current) { deliver(notify, endedAt: current) }
+                continue
+            }
             eventContinuation.yield(event)
         }
+    }
+
+    // MARK: - 由宿主自己通知的轮次
+
+    /// 一轮停下来的通知（完成、失败、停在等下一句话）推出去之前先问宿主：true = 这一轮由宿主自己通知，不推。
+    /// `endedAt` 是 store 看到它停下来的那一刻。异步：宿主可能要等一下才说得准归属。
+    /// 没装时一切照旧：同步推，次序不变。
+    public func setTurnNotificationTakeover(_ takeover: (@Sendable (_ taskId: String, _ endedAt: Date) async -> Bool)?) {
+        turnNotificationTakeover = takeover
+    }
+
+    /// 真正推出去的那一步。没人订阅事件流就直接丢，不去问宿主。
+    private func deliver(_ notify: Notify, endedAt: Date) {
+        guard let eventContinuation else { return }
+        guard let takeover = turnNotificationTakeover, endsTurn(notify) else {
+            eventContinuation.yield(.notify(notify))
+            return
+        }
+        let agentId = identity.agentId
+        Task { [weak self] in
+            guard await !takeover(notify.taskId, endedAt) else { return }
+            await self?.deliverUnclaimed(notify, agentId: agentId)
+        }
+    }
+
+    /// 问的这段时间里可能解除配对又配了新的，旧的通知不能推给新的那组。
+    private func deliverUnclaimed(_ notify: Notify, agentId: String) {
+        guard identity.agentId == agentId else { return }
+        eventContinuation?.yield(.notify(notify))
+    }
+
+    /// 带请求的提问与审批是要人当场答的，不算停下来。
+    private func endsTurn(_ notify: Notify) -> Bool {
+        switch notify.kind {
+        case .done, .failed: return true
+        case .input:
+            guard let task = tasks[notify.taskId] else { return false }
+            return task.status == .waitingInput && task.pendingRequest == nil
+        default: return false
+        }
+    }
+
+    // MARK: - 正在电脑上看的对话不打扰手机
+
+    /// 电脑上正看着的对话来了审批或提问，先留给电脑处理，过这么久还没处理再推手机。
+    public static let desktopAttentionGrace: Duration = .seconds(30)
+
+    /// 这条对话此刻是不是正被人在电脑上看着（对话窗口在最前、人没离开）。由 app 注入，没注入时通知照常全推。
+    /// 在状态变化的当口同步地问，所以实现要快、要能在任意线程上调。
+    public func setDesktopViewingProbe(_ probe: (@Sendable (String) -> Bool)?) { desktopViewingProbe = probe }
+
+    /// 问一次上面装的那个；没装、空 id 都是 false。自己决定要不要等一等的通知（看板）用它。
+    public func isViewedOnDesktop(_ taskId: String) -> Bool {
+        !taskId.isEmpty && desktopViewingProbe?(taskId) == true
+    }
+
+    /// 测试用：把等待时间换短。
+    func setDesktopAttentionGrace(_ grace: Duration) { desktopAttentionGrace = grace }
+
+    /// true = 这条通知现在不推。完成与失败人已经看见，不补；审批与提问到点还在等同一个请求才补推。
+    /// 系统授权弹窗不拦：它可能压在别的窗口后面，看着对话的人未必看得见。
+    /// 看板的也不拦：到点补推靠任务状态判断过没过期，卡片在这段时间里处理掉了从任务上看不出来，由发的一方自己等。
+    private func holdForDesktop(_ notify: Notify, endedAt: Date) -> Bool {
+        guard notify.kind != .systemPermission, notify.kind != .teamCard, isViewedOnDesktop(notify.taskId) else { return false }
+        switch notify.category {
+        case .taskDone, .taskFailed: return true
+        case .taskApproval, .taskInput:
+            let key = Self.notificationKey(tasks[notify.taskId])
+            let grace = desktopAttentionGrace
+            heldNotifications[notify.taskId]?.cancel()
+            heldNotifications[notify.taskId] = Task { [weak self] in
+                guard (try? await Task.sleep(for: grace)) != nil else { return }
+                await self?.releaseHeld(notify, key: key, endedAt: endedAt)
+            }
+            return true
+        }
+    }
+
+    private func releaseHeld(_ notify: Notify, key: NotificationKey?, endedAt: Date) {
+        heldNotifications.removeValue(forKey: notify.taskId)
+        guard let task = tasks[notify.taskId], isEnabled(task), Self.notificationKey(task) == key else { return }
+        deliver(notify, endedAt: endedAt)
     }
 
     // MARK: - 所有权
@@ -611,6 +1083,7 @@ public actor TaskStore {
         hidden[id] = ProtocolJSON.timestamp(now())
         hidden = HiddenTaskArchive.trimmed(hidden)
         flushHiddenTasks()
+        conversations?.remove(id)
         if artifactsByTask.removeValue(forKey: id) != nil { scheduleArtifactSave() }
         guard tasks[id] != nil else {
             owners.removeValue(forKey: id)
@@ -673,8 +1146,8 @@ public actor TaskStore {
         })).sorted()
     }
 
-    /// 把一个不改变任务状态的事件推进事件流。目前只有 `taskMessages`——它是一次查询的结果，
-    /// 不属于任何任务的状态，所以不走 upsert，也不该影响对账。
+    /// 把一个不改变任务状态的事件推进事件流，不走 upsert，也不该影响对账。目前有两种：`taskMessages`
+    /// 是一次查询的结果，不属于任何任务的状态；看板的 `teamCard` 通知来自卡片，去重与要不要先等等归发的一方。
     public func emit(_ event: Event) {
         publish([event])
     }
@@ -764,7 +1237,7 @@ public actor TaskStore {
             publish(events)
             return (CommandResult(commandId: command.id, ok: true, finishedAt: finishedAt), events)
         case .startTask, .followUp, .approve, .interrupt, .fetchMessages, .fetchFile, .fetchChanges, .remoteControl,
-             .mergeWorktree, .deleteTask, .removeProject, .restartConnector:
+             .mergeWorktree, .deleteTask, .removeProject, .restartConnector, .teamAction:
             // 这些都归 CommandDispatcher（要连接器或 MessageReader）；走到这里说明调用方绕过了它。
             return failure("这个版本的 Agent 还不支持 \(command.kind.rawValue)")
         }
@@ -780,6 +1253,7 @@ public actor TaskStore {
         let visible = visibleTasks()
         var counts: [ConnectorRef: Int] = [:]
         for task in visible { counts[task.connectorRef, default: 0] += 1 }
+        let projects = mergedProjects()
         let me = AgentInfo(agentId: identity.agentId, name: identity.name, platform: host.platform, online: true,
                            lastSeenAt: generatedAt, appVersion: identity.appVersion,
                            connectors: connectors.connectors(taskCounts: counts),
@@ -788,8 +1262,9 @@ public actor TaskStore {
                            capabilities: host.capabilities,
                            workspace: supportsWorkspace ? true : nil, canRemoveProjects: true,
                            canRestartConnectors: supportsConnectorRestart ? true : nil,
-                           canChooseProjectParent: supportsProjectParent ? true : nil)
-        return Snapshot(agents: [me], tasks: visible, projects: mergedProjects(),
+                           canChooseProjectParent: supportsProjectParent ? true : nil,
+                           canTeamActions: acceptsTeamActions && Self.hasBoard(projects) ? true : nil)
+        return Snapshot(agents: [me], tasks: visible, projects: projects,
                         recentResults: [], seq: 0, generatedAt: generatedAt)
     }
 
@@ -877,6 +1352,7 @@ public actor TaskStore {
             pending.cancel()
             savePhoneTasksNow()
         }
+        conversations?.flush()
         guard let pending = pendingArtifactSave else { return }
         pending.cancel()
         saveArtifactsNow()
@@ -889,8 +1365,31 @@ public actor TaskStore {
         visibleTasks().filter { phoneStarted[$0.id] != nil }
     }
 
+    /// 分发器在执行一条桌面命令之前调，与 `endDesktopStart` 成对。
+    func beginDesktopStart() { desktopStarts += 1 }
+
+    /// 桌面命令返回：`taskIds` 是它开出来的会话（失败或没有新会话时为空）。期间冒出来的其余会话，
+    /// 等所有桌面命令都返回后按手机发起的记——那是同时到的手机命令开的。
+    func endDesktopStart(_ taskIds: [String]) {
+        desktopStarts -= 1
+        for id in taskIds {
+            desktopStarted.insert(id)
+            undecidedStarts.remove(id)
+        }
+        guard desktopStarts == 0 else { return }
+        let rest = undecidedStarts
+        undecidedStarts.removeAll()
+        for id in rest { rememberPhoneStarted(id) }
+        if !rest.isEmpty { notifyLocal() }
+    }
+
     private func rememberPhoneStarted(_ taskId: String) {
-        guard phoneStarted[taskId] == nil else { return }
+        guard phoneStarted[taskId] == nil, !desktopStarted.contains(taskId),
+              conversations?.isDesktopStarted(taskId) != true else { return }
+        guard desktopStarts == 0 else {
+            undecidedStarts.insert(taskId)
+            return
+        }
         phoneStarted[taskId] = ProtocolJSON.timestamp(now())
         phoneStarted = PhoneTaskArchive.trimmed(phoneStarted, limit: Self.maxPhoneStartedTasks)
         guard phoneTasksURL != nil, pendingPhoneTasksSave == nil else { return }
@@ -997,7 +1496,8 @@ public actor TaskStore {
 
     /// 归属一律以本机为准：连接器（以及将来的 app-server 推送）不该有能力把任务记到别的电脑名下。
     /// 产物也在这里合并：连接器带来的 `artifacts`（通常是 nil）一律被 store 自己记的那份顶掉。
-    /// 自动批准（协议 3.3）同理，按盖章后的 `projectPath` 查，只写 true 或 nil，「不在项目中」的永远 nil。
+    /// 自动批准（协议 3.3）同理，按盖章后的 `projectPath` 查，只写 true 或 nil；会话自己定了审批方式的写它自己的，
+    /// 没定的「不在项目中」写默认的那一档——手机拿这个显示当前是哪一档，要和实际放不放行一致，见 `effectiveApproval`。
     /// `outsideProject` 同理，由本机规则决定，只写 true 或 nil（协议要求在项目里时省略这个键）。
     /// worktree（协议 2.7）也在这里：`projectPath` 换成主仓库，真实工作目录挪进 `worktreePath`。
     /// 工作目录取 `worktreePath ?? projectPath`，所以对盖过章的记录再盖一次结果不变。
@@ -1013,18 +1513,37 @@ public actor TaskStore {
         let projectName = root.map(Self.lastPathComponent) ?? task.projectName
         let worktreePath = root == nil ? nil : workingDirectory
         let outside: Bool? = outsideProjects.contains(projectPath) ? true : nil
-        let autoApprove: Bool? = outside == nil && autoApproveProjects.contains(projectPath) ? true : nil
-        guard task.agentId != identity.agentId || task.artifacts != artifacts || task.outsideProject != outside
+        let mode = effectiveApproval(own: ownMode(task.id), projectPath: projectPath, outside: outside == true)
+        let autoApprove: Bool? = mode == .all ? true : nil
+        let autoEdit: Bool? = mode == .edits ? true : nil
+        // 在 BotBus 里改过的名字：手机和电脑看到同一个。
+        let record = conversations?.record(task.id)
+        let title = record?.customTitle ?? task.title
+        let conversation: Bool? = record == nil ? nil : true
+        let (status, overlaid) = hostOverlay(task)
+        var pendingRequest = overlaid
+        if let request = pendingRequest {
+            // 自带范围选项的已经让人选了，不再多一个「以后都允许」。
+            pendingRequest?.alwaysAllow = request.questions == nil ? approvalGrant(requestId: request.id)?.wire : nil
+        }
+        guard task.agentId != identity.agentId || task.title != title || task.artifacts != artifacts || task.outsideProject != outside
                 || task.projectPath != projectPath || task.projectName != projectName
                 || task.worktreePath != worktreePath || task.systemPermission != systemPermission
-                || task.autoApprove != autoApprove || task.diagnosis != diagnosis else { return task }
+                || task.autoApprove != autoApprove || task.diagnosis != diagnosis || task.autoEdit != autoEdit
+                || task.conversation != conversation || task.pendingRequest != pendingRequest
+                || task.status != status else { return task }
         var copy = task
         copy.agentId = identity.agentId
+        copy.title = title
         copy.artifacts = artifacts
         copy.systemPermission = systemPermission
         copy.diagnosis = diagnosis
         copy.outsideProject = outside
         copy.autoApprove = autoApprove
+        copy.autoEdit = autoEdit
+        copy.conversation = conversation
+        copy.pendingRequest = pendingRequest
+        copy.status = status
         copy.projectPath = projectPath
         copy.projectName = projectName
         copy.worktreePath = worktreePath
@@ -1076,6 +1595,7 @@ public actor TaskStore {
         if task.status != .failed { clearFailureDiagnostics(for: task.id) }
         tasks[task.id] = task
         if task.origin == .watch { rememberPhoneStarted(task.id) }
+        conversations?.refresh(from: task)
         let restoredProject = projectDismissals.reconcile([task])
         if restoredProject { try? saveProjectDismissals() }
         var events: [Event] = projectDismissals.hides(task) ? [] : [.taskUpdated(task)]
@@ -1087,6 +1607,8 @@ public actor TaskStore {
                                      dedupe: observedNotification == nil) {
             events.append(.notify(notify))
         }
+        // Claude 跑完后空等下一句话（`waitingInput` 不带请求）：这一轮已经没有人在等宿主的审批了。
+        if task.status == .waitingInput, task.pendingRequest == nil { cancelHostRequests(task.id) }
         // 初次 reconcile 与静默恢复不扫描；同一次 failed 的文字/时间变化也不重复扫描。
         if notifyAllowed, task.status == .failed, previous?.status != .failed {
             scheduleSystemPermissionInspection(for: task.id)
@@ -1096,6 +1618,7 @@ public actor TaskStore {
         if !active.contains(task.status), previous.map({ active.contains($0.status) }) ?? true {
             turnEnds[task.id, default: TurnEnds()].count += 1
             turnEnds[task.id]?.notifyAllowed = notifyAllowed
+            cancelHostRequests(task.id)
             let botbusTurn = botbusTurns.remove(task.id) != nil
             if notifyAllowed, botbusTurn, task.status == .failed, connectorDiagnoses[task.id] == nil {
                 scheduleDirectoryInspection(for: task.id, path: task.workingDirectory)
@@ -1124,6 +1647,7 @@ public actor TaskStore {
 
     /// 任务从 store 里拿掉（删除、隐藏、对账消失、停用）：失败诊断与「BotBus 起的这一轮」的记账一起清掉。
     private func forgetFailureState(for taskId: String) {
+        cancelHostRequests(taskId)
         clearFailureDiagnostics(for: taskId)
         botbusTurns.remove(taskId)
         turnEnds.removeValue(forKey: taskId)
@@ -1228,6 +1752,11 @@ public actor TaskStore {
     }
 
     private var remoteControlProbe: (@Sendable () -> Bool)?
+    private var desktopViewingProbe: (@Sendable (String) -> Bool)?
+    private var turnNotificationTakeover: (@Sendable (String, Date) async -> Bool)?
+    private var desktopAttentionGrace = TaskStore.desktopAttentionGrace
+    /// 留给电脑处理的审批与提问，到点补推；同一任务来了新的就换掉旧的。
+    private var heldNotifications: [String: Task<Void, Never>] = [:]
     private var onRemoteControlNeeded: (@Sendable (String) -> Void)?
 
     /// 只在进入四种值得打扰用户的状态时通知；同一任务同一身份（状态 + 请求）30 秒内不重复。
@@ -1298,9 +1827,10 @@ public actor TaskStore {
         return connectors.acpDisplayName(id) ?? id
     }
 
-    /// 已启用来源的项目按 `(agentId, path)` 去重（保留 lastUsedAt 较新的），按 lastUsedAt 降序，最多 30 个。
+    /// 已启用来源的项目按 `(agentId, path)` 去重（保留 lastUsedAt 较新的），按 lastUsedAt 降序，最多 30 个（带看板的不受这个数限制）。
     /// 去重键不能只用 path：协议 v2 里两台电脑可以有同名路径，`Project.id` 就是 `"<agentId>/<path>"`。
     /// 不算项目的目录（主目录等，见 `OutsideProjectRule`）先滤掉，不占 30 个的名额。
+    /// 带看板的（协议 3.13）没有连接器报过也在，名额先给它们：很久没动静的项目可能正有卡片在等人。
     private func mergedProjects() -> [Project] {
         var byIdentity: [String: Project] = [:]
         // 这里按来源判是有意的：`Project` 没有 `connectorId`，没法在这一层按单个 ACP agent 过滤；
@@ -1313,13 +1843,30 @@ public actor TaskStore {
                 byIdentity[project.id] = project
             }
         }
+        for (path, entry) in projectBoards where !outsideProjects.contains(path)
+            && !projectDismissals.hidesProject(agentId: identity.agentId, path: path) {
+            var project = Project(agentId: identity.agentId, path: path, name: Self.lastPathComponent(path),
+                                  lastUsedAt: entry.lastUsedAt, pinned: false)
+            if let reported = byIdentity[project.id] { project = reported }
+            project.board = entry.board
+            byIdentity[project.id] = project
+        }
         let sorted = byIdentity.values.sorted {
             $0.lastUsedAt == $1.lastUsedAt ? $0.id < $1.id : $0.lastUsedAt > $1.lastUsedAt
         }
+        // 带看板的全留（超过 30 个也留），剩下的名额给最近用过的。
+        var rest = Self.maxProjects - sorted.filter { $0.board != nil }.count
+        let kept = sorted.filter { project in
+            if project.board != nil { return true }
+            rest -= 1
+            return rest >= 0
+        }
         // 自动批准（协议 3.3）在这里统一打上：连接器报的项目不带它，按路径查本机设置。
-        return sorted.prefix(Self.maxProjects).map { project in
+        return kept.map { project in
             var copy = project
-            copy.autoApprove = autoApproveProjects.contains(project.path) ? true : nil
+            let mode = approvalMode(project: project.path)
+            copy.autoApprove = mode == .all ? true : nil
+            copy.autoEdit = mode == .edits ? true : nil
             return copy
         }
     }

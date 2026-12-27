@@ -1,0 +1,12 @@
+{
+  "id": "3a4b5c6d-7e8f-4a0b-8c1d-2e3f4a5b6c07",
+  "createdAt": "2026-12-27T01:10:00Z",
+  "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+  "kind": "teamAction",
+  "teamAction": {
+    "action": "retry",
+    "projectPath": "/Users/demo/Projects/growth",
+    "cardId": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c1",
+    "revision": "b7e1f09c2a44d310"
+  }
+}

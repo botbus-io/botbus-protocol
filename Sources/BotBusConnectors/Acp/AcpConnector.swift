@@ -124,6 +124,8 @@ public actor AcpConnector {
     var turns: [String: Turn] = [:]
     /// 被我们主动关掉进程打断的轮次（配置变了、空闲）：收尾时记 interrupted。
     private var cancelledTurns: Set<String> = []
+    /// 已经发了 `session/cancel`、还没收尾的轮次：之后来的审批不放行。
+    private var cancelling: Set<UUID> = []
     /// 正在准备续聊（拉起进程、载入会话）的会话：挡住同一会话的并发续聊。
     private var preparing: Set<String> = []
     /// 正在 `session/load` 的会话：续聊与读记录并发时共用同一次载入，不重放两遍。
@@ -286,7 +288,7 @@ public actor AcpConnector {
         let sessionId: String
         do {
             sessionId = try await running.client.newSession(cwd: projectPath,
-                                                            mcpServers: injection.map { [.botbus($0)] } ?? [])
+                                                            mcpServers: injection.map(AcpMcpServer.botbus) ?? [])
         } catch {
             throw await failure(error)
         }
@@ -380,9 +382,10 @@ public actor AcpConnector {
     public func interrupt(taskId: String) async throws -> ConnectorOutcome {
         let sessionId = try sessionId(taskId)
         if reverseOwner[sessionId] != nil { return try await interruptOverReverse(sessionId, taskId: taskId) }
-        guard turns[sessionId] != nil, let running else {
+        guard let turn = turns[sessionId], let running else {
             throw ConnectorError("这个会话现在没有在 BotBus 里运行，只能在电脑上中断")
         }
+        cancelling.insert(turn.id)
         touchCommandActivity()
         // ACP 要求：发 `session/cancel` 时挂着的审批一律回 cancelled。同 `approve`，先写状态再放行。
         if let box = waiters.removeValue(forKey: sessionId) {
@@ -659,6 +662,17 @@ public actor AcpConnector {
 
     /// 把审批挂到手机上，等手机（或一轮结束、进程退出、电脑上先答掉）给出结果。
     func askPhone(_ request: AcpPermissionRequest) async -> AcpPermissionOutcome {
+        guard sessions[request.sessionId] != nil else { return .unanswered }
+        // 自己拉起的那一轮开着自动批准：直接放行，不挂卡片。终端里开的（反向连接）照旧问，那不是 BotBus 起的。
+        if reverseOwner[request.sessionId] == nil, let turn = turns[request.sessionId]?.id,
+           let option = request.optionId(for: .allow) {
+            let record = sessions[request.sessionId]?.record
+            let approved = await store.autoApproves(taskId: identity.taskId(sessionId: request.sessionId),
+                                                    workingDirectory: record?.workingDirectory)
+            // 问的这会儿这一轮可能停了：停了的不放行。
+            guard turns[request.sessionId]?.id == turn, !cancelling.contains(turn) else { return .cancelled }
+            if approved { return .selected(optionId: option) }
+        }
         guard var state = sessions[request.sessionId] else { return .unanswered }
         // 反向连接上请求与通知走不同的路（请求各起一个 Task，通知串行），电脑上先答掉的
         // `_botbus/permission_resolved` 可能比这条请求先到：那就别再挂到手机上。
@@ -682,7 +696,7 @@ public actor AcpConnector {
         if let running { return running }
         if let starting { return try await starting.value }
         guard let executable = spec.executable else {
-            throw ConnectorError(missingCommand ?? "\(spec.name) 没有配置启动命令，没法从手机新建任务")
+            throw ConnectorError(missingCommand ?? "\(spec.name) 没有配置启动命令，没法新建任务")
         }
         generation += 1
         exitedEarly.removeAll()
@@ -851,6 +865,7 @@ public actor AcpConnector {
 
     private func finishTurn(_ sessionId: String, turnId: UUID, stop: AcpStopReason?, error: String?) async {
         // `stop()` 已经收过尾，或者早已换成了新的一轮：不动。
+        cancelling.remove(turnId)
         guard turns[sessionId]?.id == turnId else { return }
         turns.removeValue(forKey: sessionId)
         let cancelledByUs = cancelledTurns.remove(sessionId) != nil
@@ -945,7 +960,7 @@ public actor AcpConnector {
         defer { replays.removeValue(forKey: sessionId) }
         do {
             try await running.client.loadSession(sessionId, cwd: replay.record.workingDirectory,
-                                                 mcpServers: injection.map { [.botbus($0)] } ?? [])
+                                                 mcpServers: injection.map(AcpMcpServer.botbus) ?? [])
         } catch {
             throw await failure(error)
         }
@@ -975,7 +990,7 @@ public actor AcpConnector {
         guard reverseOwner[sessionId] == nil else { throw TakenOverByReverse() }
         do {
             try await running.client.resumeSession(sessionId, cwd: state.record.workingDirectory,
-                                                   mcpServers: injection.map { [.botbus($0)] } ?? [])
+                                                   mcpServers: injection.map(AcpMcpServer.botbus) ?? [])
         } catch {
             throw await failure(error)
         }

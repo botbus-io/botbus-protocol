@@ -3,7 +3,7 @@ import Foundation
 public struct Command: Codable, Hashable, Sendable, Identifiable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
         case startTask, followUp, approve, interrupt, setConnectorEnabled, fetchMessages, fetchFile, fetchChanges
-        case remoteControl, mergeWorktree, deleteTask, removeProject, restartConnector
+        case remoteControl, mergeWorktree, deleteTask, removeProject, restartConnector, teamAction
     }
 
     public struct StartTask: Codable, Hashable, Sendable {
@@ -25,6 +25,9 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         /// 协议 3.3：把这条会话所在项目的「自动批准」设为开（true）或关（false），从第一轮起生效、之后沿用。
         /// 省略 = 不动。只有报了 `ConnectorInfo.canAutoApprove` 的 agent 收；「不在项目中」的会话不收。
         public var autoApprove: Bool?
+        /// 协议 3.12：把这条会话所在项目改成「自动修改文件」。只写 true，而且必须和 `autoApprove: false` 一起
+        /// （不认它的电脑就停在逐条确认）；要关掉时只发 `autoApprove`。只有报了 `ConnectorInfo.canAutoEdit` 的 agent 收。
+        public var autoEdit: Bool?
         /// 协议 3.4：在项目仓库新开的 git worktree 里跑（`<仓库>/.claude/worktrees/<名字>`，分支 `botbus/<名字>`）。
         /// 只写 true；只和非空的 `projectPath` 一起出现，不和 `newProject` 同时出现，OpenClaw 不收。
         /// 电脑建不了（不是 git 仓库、还没有提交、detached HEAD）时照旧在 `projectPath` 里跑。
@@ -36,7 +39,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         public init(source: TaskSource, projectPath: String, prompt: String, newProject: String? = nil,
                     attachments: [MessageAttachment]? = nil, connectorId: String? = nil,
                     model: String? = nil, effort: String? = nil, autoApprove: Bool? = nil, worktree: Bool? = nil,
-                    newProjectParent: String? = nil) {
+                    newProjectParent: String? = nil, autoEdit: Bool? = nil) {
             self.source = source
             self.projectPath = projectPath
             self.prompt = prompt
@@ -48,11 +51,12 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
             self.autoApprove = autoApprove
             self.worktree = worktree
             self.newProjectParent = newProjectParent
+            self.autoEdit = autoEdit
         }
 
         private enum CodingKeys: String, CodingKey {
             case source, projectPath, prompt, newProject, attachments, connectorId, model, effort, autoApprove, worktree
-            case newProjectParent
+            case newProjectParent, autoEdit
         }
 
         public init(from decoder: Decoder) throws {
@@ -68,6 +72,8 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
             autoApprove = try container.decodeIfPresent(Bool.self, forKey: .autoApprove)
             worktree = try container.decodeIfPresent(Bool.self, forKey: .worktree)
             newProjectParent = try container.decodeIfPresent(String.self, forKey: .newProjectParent)
+            autoEdit = try container.decodeIfPresent(Bool.self, forKey: .autoEdit)
+            try Command.checkAutoEdit(autoEdit, autoApprove: autoApprove, codingPath: container.codingPath)
             if let newProjectParent {
                 guard newProject != nil, !newProjectParent.isEmpty,
                       newProjectParent.count <= Self.maxNewProjectParentLength else {
@@ -126,20 +132,24 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         /// 协议 3.2：从这一轮起换成这档思考强度，之后沿用。省略 = 不换。
         public var effort: String?
         /// 协议 3.3：把这条会话所在项目的「自动批准」设为开（true）或关（false），从这一轮起生效、之后沿用。
-        /// 省略 = 不动。规则同 `StartTask.autoApprove`。
+        /// 省略 = 不动。规则同 `StartTask.autoApprove`。会话有自己的审批方式时改不了：和它现在那一档（见 `TaskRecord.autoApprove`）
+        /// 不同就整条拒绝，相同则照常续聊，都不动项目的设置。
         public var autoApprove: Bool?
+        /// 协议 3.12：把这条会话所在项目改成「自动修改文件」。规则同 `StartTask.autoEdit`；会话有自己的审批方式时同上。
+        public var autoEdit: Bool?
 
         public init(taskId: String, prompt: String, attachments: [MessageAttachment]? = nil,
-                    model: String? = nil, effort: String? = nil, autoApprove: Bool? = nil) {
+                    model: String? = nil, effort: String? = nil, autoApprove: Bool? = nil, autoEdit: Bool? = nil) {
             self.taskId = taskId
             self.prompt = prompt
             self.attachments = attachments
             self.model = model
             self.effort = effort
             self.autoApprove = autoApprove
+            self.autoEdit = autoEdit
         }
 
-        private enum CodingKeys: String, CodingKey { case taskId, prompt, attachments, model, effort, autoApprove }
+        private enum CodingKeys: String, CodingKey { case taskId, prompt, attachments, model, effort, autoApprove, autoEdit }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -149,6 +159,8 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
             model = try container.decodeIfPresent(String.self, forKey: .model)
             effort = try container.decodeIfPresent(String.self, forKey: .effort)
             autoApprove = try container.decodeIfPresent(Bool.self, forKey: .autoApprove)
+            autoEdit = try container.decodeIfPresent(Bool.self, forKey: .autoEdit)
+            try Command.checkAutoEdit(autoEdit, autoApprove: autoApprove, codingPath: container.codingPath)
             if let model, !ModelOption.isValidId(model) {
                 throw DecodingError.dataCorruptedError(forKey: .model, in: container, debugDescription: "invalid model id")
             }
@@ -166,12 +178,40 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         /// 协议 2.14：回答 `PendingRequest.questions`。键是 `PendingQuestion.id`，值是选中的选项 `label`
         /// （多选时多个），也可以是用户自己打的字。只和 `decision = allow` 一起出现；`deny` 表示不回答。
         public var answers: [String: [String]]?
-        public init(taskId: String, requestId: String, decision: Decision, answers: [String: [String]]? = nil) {
+        /// 协议 3.12：按 `PendingRequest.alwaysAllow` 的范围，以后都允许。只写 true，只和 `decision = allow` 一起、
+        /// 不和 `answers` 一起出现。电脑那边这条请求已经没有范围可放开时，就当这一次的批准。
+        public var always: Bool?
+        public init(taskId: String, requestId: String, decision: Decision, answers: [String: [String]]? = nil,
+                    always: Bool? = nil) {
             self.taskId = taskId
             self.requestId = requestId
             self.decision = decision
             self.answers = answers
+            self.always = always
         }
+
+        private enum CodingKeys: String, CodingKey { case taskId, requestId, decision, answers, always }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            taskId = try container.decode(String.self, forKey: .taskId)
+            requestId = try container.decode(String.self, forKey: .requestId)
+            decision = try container.decode(Decision.self, forKey: .decision)
+            answers = try container.decodeIfPresent([String: [String]].self, forKey: .answers)
+            always = try container.decodeIfPresent(Bool.self, forKey: .always)
+            if let always, !always || decision != .allow || answers != nil {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .always, in: container,
+                    debugDescription: "always must be true, with decision allow and without answers")
+            }
+        }
+    }
+
+    /// `autoEdit` 只写 true，且只和 `autoApprove: false` 一起出现（协议 3.12）。
+    fileprivate static func checkAutoEdit(_ autoEdit: Bool?, autoApprove: Bool?, codingPath: [any CodingKey]) throws {
+        guard let autoEdit, !autoEdit || autoApprove != false else { return }
+        throw DecodingError.dataCorrupted(.init(
+            codingPath: codingPath, debugDescription: "autoEdit must be true and only appear with autoApprove false"))
     }
 
     public struct Interrupt: Codable, Hashable, Sendable {
@@ -308,6 +348,129 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// 协议 3.13：在手机上操作一个项目的团队看板（`Project.board`）。只发给报了 `AgentInfo.canTeamActions` 的电脑。
+    ///
+    /// 手机能做的就这几样。放开自动交接、改审批方式、重做对外的一步、换人、改团队都不在协议里，只能在电脑上做：
+    /// 丢了的手机不该能给团队放权。用下面的构造器建，保证字段与动作配得上。
+    public struct TeamAction: Codable, Hashable, Sendable {
+        public enum Action: String, Codable, Sendable, CaseIterable {
+            /// 点头：交给下一位；最后一步则是通过并完成。
+            case handOff
+            /// 退回这一步，在原对话里返工。
+            case sendBack
+            case start
+            /// 停掉正在跑的一棒，或把排队的拿下来。
+            case stop
+            /// 新建一张卡片放进「待办」，不自动开始。
+            case createCard
+            /// 整队暂停或继续。
+            case setPaused
+        }
+
+        public struct NewCard: Codable, Hashable, Sendable {
+            public var title: String
+            /// 可以是空串。
+            public var goal: String
+            /// 流程 id。
+            public var flow: String
+
+            public static let maxTitleLength = 80
+            public static let maxGoalLength = 2000
+
+            public init(title: String, goal: String, flow: String) {
+                self.title = title
+                self.goal = goal
+                self.flow = flow
+            }
+
+            /// 电脑收不收。手机发之前先查：不合格的命令电脑解不开，也就回不了结果。
+            public var isValid: Bool {
+                !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && title.count <= Self.maxTitleLength
+                    && goal.count <= Self.maxGoalLength && !flow.isEmpty
+            }
+        }
+
+        public static let maxReasonLength = 1000
+
+        public var action: Action
+        /// 看板所在的项目（`Project.path`）。
+        public var projectPath: String
+        /// 哪张卡片。`handOff`、`sendBack`、`start`、`stop` 必填，其余省略。
+        public var cardId: String?
+        /// 手机点的时候看到的 `TeamBoard.Card.revision`，和 `cardId` 一起出现。电脑那边已经不是它了就不执行、回失败：
+        /// 手机上的画面可能是旧的，点头点的必须是人看见的那一版。
+        public var revision: String?
+        /// 退回的原因，只随 `sendBack`，必填。
+        public var reason: String?
+        /// 只随 `createCard`，必填。
+        public var card: NewCard?
+        /// 只随 `setPaused`，必填。写的是目标状态而不是「切换」，重复收到也不会反过来。
+        public var paused: Bool?
+
+        private init(action: Action, projectPath: String, cardId: String? = nil, revision: String? = nil,
+                     reason: String? = nil, card: NewCard? = nil, paused: Bool? = nil) {
+            self.action = action
+            self.projectPath = projectPath
+            self.cardId = cardId
+            self.revision = revision
+            self.reason = reason
+            self.card = card
+            self.paused = paused
+        }
+
+        public static func handOff(_ card: TeamBoard.Card, projectPath: String) -> TeamAction {
+            TeamAction(action: .handOff, projectPath: projectPath, cardId: card.id, revision: card.revision)
+        }
+        public static func sendBack(_ card: TeamBoard.Card, reason: String, projectPath: String) -> TeamAction {
+            TeamAction(action: .sendBack, projectPath: projectPath, cardId: card.id, revision: card.revision, reason: reason)
+        }
+        public static func start(_ card: TeamBoard.Card, projectPath: String) -> TeamAction {
+            TeamAction(action: .start, projectPath: projectPath, cardId: card.id, revision: card.revision)
+        }
+        public static func stop(_ card: TeamBoard.Card, projectPath: String) -> TeamAction {
+            TeamAction(action: .stop, projectPath: projectPath, cardId: card.id, revision: card.revision)
+        }
+        public static func createCard(_ card: NewCard, projectPath: String) -> TeamAction {
+            TeamAction(action: .createCard, projectPath: projectPath, card: card)
+        }
+        public static func setPaused(_ paused: Bool, projectPath: String) -> TeamAction {
+            TeamAction(action: .setPaused, projectPath: projectPath, paused: paused)
+        }
+
+        /// 退回的原因能不能发：去掉首尾空白后非空、不超过 `maxReasonLength` 字。
+        public static func isValidReason(_ reason: String) -> Bool {
+            !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && reason.count <= maxReasonLength
+        }
+
+        private enum CodingKeys: String, CodingKey { case action, projectPath, cardId, revision, reason, card, paused }
+
+        /// 每个动作恰好带它要的字段，多了少了都不收。
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            action = try container.decode(Action.self, forKey: .action)
+            projectPath = try container.decode(String.self, forKey: .projectPath)
+            cardId = try container.decodeIfPresent(String.self, forKey: .cardId)
+            revision = try container.decodeIfPresent(String.self, forKey: .revision)
+            reason = try container.decodeIfPresent(String.self, forKey: .reason)
+            card = try container.decodeIfPresent(NewCard.self, forKey: .card)
+            paused = try container.decodeIfPresent(Bool.self, forKey: .paused)
+
+            let onCard = switch action {
+            case .handOff, .sendBack, .start, .stop: true
+            case .createCard, .setPaused: false
+            }
+            guard !projectPath.isEmpty,
+                  onCard ? cardId?.isEmpty == false && revision?.isEmpty == false : cardId == nil && revision == nil,
+                  action == .sendBack ? reason.map(Self.isValidReason) == true : reason == nil,
+                  action == .createCard ? card?.isValid == true : card == nil,
+                  (action == .setPaused) == (paused != nil) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .action, in: container,
+                    debugDescription: "fields do not match team action \(action.rawValue)")
+            }
+        }
+    }
+
     /// 远程操作这台电脑的桌面（协议 2.12）。人不在电脑前、agent 卡在只有人能做的那一步时
     /// （登录、密码、确认弹窗），手机接管鼠标键盘。
     ///
@@ -340,6 +503,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
     public var deleteTask: DeleteTask?
     public var removeProject: RemoveProject?
     public var restartConnector: RestartConnector?
+    public var teamAction: TeamAction?
 
     public init(id: String = UUID().uuidString.lowercased(), createdAt: String, agentId: String, kind: Kind,
                 startTask: StartTask? = nil, followUp: FollowUp? = nil,
@@ -348,7 +512,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
                 fetchFile: FetchFile? = nil, fetchChanges: FetchChanges? = nil,
                 remoteControl: RemoteControl? = nil, mergeWorktree: MergeWorktree? = nil,
                 deleteTask: DeleteTask? = nil, removeProject: RemoveProject? = nil,
-                restartConnector: RestartConnector? = nil) {
+                restartConnector: RestartConnector? = nil, teamAction: TeamAction? = nil) {
         self.id = id
         self.createdAt = createdAt
         self.agentId = agentId
@@ -366,11 +530,13 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         self.deleteTask = deleteTask
         self.removeProject = removeProject
         self.restartConnector = restartConnector
+        self.teamAction = teamAction
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, createdAt, agentId, kind, startTask, followUp, approve, interrupt, setConnectorEnabled, fetchMessages
         case fetchFile, fetchChanges, remoteControl, mergeWorktree, deleteTask, removeProject, restartConnector
+        case teamAction
     }
 
     private var hasPayloadForKind: Bool {
@@ -388,6 +554,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         case .deleteTask: deleteTask != nil
         case .removeProject: removeProject != nil
         case .restartConnector: restartConnector != nil
+        case .teamAction: teamAction != nil
         }
     }
 
@@ -412,6 +579,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         deleteTask = try container.decodeIfPresent(DeleteTask.self, forKey: .deleteTask)
         removeProject = try container.decodeIfPresent(RemoveProject.self, forKey: .removeProject)
         restartConnector = try container.decodeIfPresent(RestartConnector.self, forKey: .restartConnector)
+        teamAction = try container.decodeIfPresent(TeamAction.self, forKey: .teamAction)
 
         guard hasPayloadForKind else {
             throw DecodingError.dataCorruptedError(
@@ -431,6 +599,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         if kind != .deleteTask { deleteTask = nil }
         if kind != .removeProject { removeProject = nil }
         if kind != .restartConnector { restartConnector = nil }
+        if kind != .teamAction { teamAction = nil }
     }
 
     /// 编码方向同样守住这条规则：载荷缺失直接拒绝编码，与 kind 不符的载荷不写出。
@@ -456,6 +625,7 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
         case .removeProject: try container.encode(required(removeProject, encoder), forKey: .removeProject)
         case .restartConnector:
             try container.encode(required(restartConnector, encoder), forKey: .restartConnector)
+        case .teamAction: try container.encode(required(teamAction, encoder), forKey: .teamAction)
         }
     }
 
@@ -528,6 +698,12 @@ public struct Command: Codable, Hashable, Sendable, Identifiable {
                                        id: String = UUID().uuidString.lowercased(),
                                        agentId: String) -> Command {
         Command(id: id, createdAt: createdAt, agentId: agentId, kind: .restartConnector, restartConnector: payload)
+    }
+
+    public static func teamAction(_ payload: TeamAction, createdAt: String,
+                                  id: String = UUID().uuidString.lowercased(),
+                                  agentId: String) -> Command {
+        Command(id: id, createdAt: createdAt, agentId: agentId, kind: .teamAction, teamAction: payload)
     }
 
     public static func mergeWorktree(_ payload: MergeWorktree, createdAt: String,

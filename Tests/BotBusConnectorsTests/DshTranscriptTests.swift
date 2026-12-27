@@ -262,6 +262,42 @@ final class DshTranscriptDecoderTests: XCTestCase {
         #endif
     }
 
+    /// macOS 的 Foundation 在每条线程上按**地址**记着它起过的子进程，对象释放了也不划掉。新的 `Process` 用上旧地址、
+    /// 在别的线程上起，再回到记着这个地址的线程上 `waitUntilExit()`，就会一直等一个只投给起它那条线程的通知。
+    /// 所以先让 GCD 的线程都起过、放掉过一批，再解码：每一次都要回得来。
+    func testDecodingReturnsOnThreadsThatLaunchedOtherProcesses() async throws {
+        #if !os(Windows)
+        let all = expectation(description: "every decode returned")
+        let work = Task {
+            for _ in 0..<6 {
+                // 占住一批 GCD 线程，每条同时起几个（各占一个地址），等完一起放掉。
+                await withCheckedContinuation { done in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        DispatchQueue.concurrentPerform(iterations: 24) { _ in
+                            let batch = (0..<12).map { _ in
+                                let process = Process()
+                                process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+                                return process
+                            }
+                            for process in batch where (try? process.run()) != nil { process.waitUntilExit() }
+                        }
+                        done.resume()
+                    }
+                }
+                for _ in 0..<10 {
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        for _ in 0..<6 { group.addTask { _ = try await DshTranscriptDecoder.runProcess("/usr/bin/true", [], 10) } }
+                        try await group.waitForAll()
+                    }
+                }
+            }
+            all.fulfill()
+        }
+        defer { work.cancel() }
+        await fulfillment(of: [all], timeout: 60)
+        #endif
+    }
+
     /// 真 node：拿 node 自己的 `zstdCompressSync` 把 JSONL 按几段各压一帧再拼起来（同 dsh 追加写的形状），
     /// 解回来要逐字节一样；只要尾部时头行照给、事件行完整。本机没有够新的 node 就跳过。
     func testRealNodeDecodesMultiFrameZstd() async throws {

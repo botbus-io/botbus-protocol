@@ -12,6 +12,7 @@ public extension ConnectorDescriptor {
                            claudePaths: @escaping @Sendable () -> ClaudePaths = { ClaudePaths() },
                            claudeBinary: @escaping @Sendable () -> String? = { ClaudePaths.detectClaudeBinary() },
                            claudeHooksInstalled: @escaping @Sendable () -> Bool = { false },
+                           claudeHooksOptional: Bool = false,
                            hermesPaths: @escaping @Sendable () -> HermesPaths = { HermesPaths() },
                            hermesBinary: @escaping @Sendable () -> String? = { HermesPaths.detectHermesBinary() },
                            piPaths: @escaping @Sendable () -> PiPaths = { PiPaths() },
@@ -24,7 +25,9 @@ public extension ConnectorDescriptor {
         ConnectorKind.allCases.compactMap { kind -> ConnectorDescriptor? in
             switch kind {
             case .codex: return codex(paths: codexPaths, binary: codexBinary)
-            case .claude: return claude(paths: claudePaths, binary: claudeBinary, hooksInstalled: claudeHooksInstalled)
+            case .claude:
+                return claude(paths: claudePaths, binary: claudeBinary, hooksInstalled: claudeHooksInstalled,
+                              hooksOptional: claudeHooksOptional)
             case .hermes: return hermes(paths: hermesPaths, binary: hermesBinary)
             case .pi: return pi(paths: piPaths, binary: piBinary)
             case .openclaw: return openClaw(paths: openClawPaths, binary: openClawBinary)
@@ -132,10 +135,12 @@ public extension ConnectorDescriptor {
 
     /// Claude Code：可执行文件与 `~/.claude` 任一存在即算"检测到"，但**hooks 没装就只是可用而不健康**——
     /// 没有 hooks 就看不见电脑上正在跑的会话，这时候在界面上显示"正常"是骗人的。
+    /// `hooksOptional`：宿主自己有对话页（Mac），只在里面聊用不着 hooks（那一轮的审批走控制协议），没装不算问题。
     /// 反过来只有 hooks 没有二进制也不行：看得见，但发不了新任务。
     public static func claude(paths: @escaping @Sendable () -> ClaudePaths = { ClaudePaths() },
                               binary: @escaping @Sendable () -> String? = { ClaudePaths.detectClaudeBinary() },
-                              hooksInstalled: @escaping @Sendable () -> Bool) -> ConnectorDescriptor {
+                              hooksInstalled: @escaping @Sendable () -> Bool,
+                              hooksOptional: Bool = false) -> ConnectorDescriptor {
         ConnectorDescriptor(kind: .claude, displayName: "Claude Code", defaultEnabled: true) {
             let home = paths()
             let hasBinary = binary() != nil
@@ -143,7 +148,8 @@ public extension ConnectorDescriptor {
                 return ConnectorProbe(available: false, status: .degraded,
                                       lastError: "本机未检测到 Claude Code")
             }
-            switch (hasBinary, hooksInstalled()) {
+            let hasHooks = hooksInstalled()
+            switch (hasBinary, hasBinary && hooksOptional || hasHooks) {
             case (true, true):
                 return ConnectorProbe(available: true, status: .ok)
             case (true, false):

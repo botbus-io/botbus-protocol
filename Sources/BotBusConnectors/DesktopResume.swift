@@ -14,21 +14,26 @@ public struct DesktopResumeCommand: Hashable, Sendable {
     /// 只给这一条命令放到 PATH 最前的目录。Pi / OpenClaw 是 `#!/usr/bin/env node` 脚本，
     /// 用户 shell 里排在前面的 node（常见是 nvm 的旧版本）可能跑不动它们；和连接器一样用脚本旁边的那个。
     public var pathDirectories: [String]
+    /// 只给这一条命令设的环境变量（换登录的账户用）。
+    public var environment: [String: String]
 
-    public init(executable: String, arguments: [String], workingDirectory: String, pathDirectories: [String] = []) {
+    public init(executable: String, arguments: [String], workingDirectory: String, pathDirectories: [String] = [],
+                environment: [String: String] = [:]) {
         self.executable = executable
         self.arguments = arguments
         self.workingDirectory = workingDirectory
         self.pathDirectories = pathDirectories
+        self.environment = environment
     }
 
-    /// 一行 shell：`cd '<目录>' && [PATH='<目录>':"$PATH"] '<可执行文件>' '<参数>'…`，每一段都单引号转义。
+    /// 一行 shell：`cd '<目录>' && [变量='<值>'…] [PATH='<目录>':"$PATH"] '<可执行文件>' '<参数>'…`，每一段都单引号转义。
     /// PATH 前缀只作用于这一条命令，之后留给用户的 shell 不受影响。
     public var shellLine: String {
         let command = ([executable] + arguments).map(Self.quoted).joined(separator: " ")
         let path = pathDirectories.isEmpty
             ? "" : "PATH=\(Self.quoted(pathDirectories.joined(separator: ":"))):\"$PATH\" "
-        return "cd \(Self.quoted(workingDirectory)) && \(path)\(command)"
+        let variables = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\(Self.quoted($0.value)) " }.joined()
+        return "cd \(Self.quoted(workingDirectory)) && \(variables)\(path)\(command)"
     }
 
     static func quoted(_ text: String) -> String {

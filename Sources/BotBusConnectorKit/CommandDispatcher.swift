@@ -28,7 +28,8 @@ public actor CommandDispatcher {
     private static let log = PlatformLogger(subsystem: "io.botbus.agent", category: "dispatcher")
 
     /// 内部失败。带上已知的 taskId，失败的回执也能被客户端对上号。
-    private struct DispatchFailure: Error {
+    private struct DispatchFailure: LocalizedError {
+        var errorDescription: String? { message }
         let message: String
         let taskId: String?
         /// 协议 3.7：`onTask` 包着的连接器错误带的失败原因。
@@ -92,6 +93,8 @@ public actor CommandDispatcher {
     private var restartingConnectors: Set<ConnectorRef> = []
     private let directoryProbe: DirectoryProbe?
     private var systemPermissionInspector: SystemPermissionInspector?
+    private var projectRemovalObserver: (@Sendable (String) async -> Void)?
+    private var teamActions: (@Sendable (Command.TeamAction) async throws -> Void)?
     private let systemPermissionInspectionTimeout: TimeInterval
     private var systemPermissionGeneration = 0
     private var entries: [String: Entry] = [:]
@@ -145,6 +148,43 @@ public actor CommandDispatcher {
         connectors.removeValue(forKey: kind)
     }
 
+    /// 改一个项目（盖章后的路径）的审批方式，并告诉正在跑的那几轮。
+    public func setApprovalMode(_ mode: ApprovalMode, project: String) async {
+        await store.setApprovalMode(mode, project: project)
+        await approvalModesChanged()
+    }
+
+    private func approvalModesChanged() async {
+        for connector in connectors.values { await connector.approvalModeChanged() }
+    }
+
+    /// 项目移出列表之后、回执之前叫一次，给规范化过的路径；早就移出、这次等于没做的也叫。
+    public func setProjectRemovalObserver(_ observer: (@Sendable (String) async -> Void)?) {
+        projectRemovalObserver = observer
+    }
+
+    /// 处理手机的 `teamAction`（协议 3.13）；nil = 不支持。报给手机的 `AgentInfo.canTeamActions` 跟着变。
+    /// 闭包抛的错原样（`errorDescription`）回给手机。
+    public func setTeamActions(_ handler: (@Sendable (Command.TeamAction) async throws -> Void)?) async {
+        teamActions = handler
+        await store.setAcceptsTeamActions(handler != nil)
+    }
+
+    /// 等这条会话里 BotBus 起的那一轮真的停下，见 `TaskConnector.waitUntilStopped`。认不出来源、本机没有这个
+    /// 连接器也是 true：BotBus 没有在跑它。上次崩溃留下的进程还没结束的算没停，连接器还没装上时也认得出。
+    public func waitUntilStopped(_ taskId: String, timeout: Duration = .seconds(15)) async -> Bool {
+        guard let source = TaskSource(taskId: taskId), let kind = ConnectorKind(source) else { return true }
+        guard let connector = connectors[kind] else {
+            let deadline = ContinuousClock.now + timeout
+            while store.processes.hasLeftover(running: taskId) {
+                guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return true
+        }
+        return await connector.waitUntilStopped(taskId: taskId, timeout: timeout)
+    }
+
     /// 注册（或替换）一个对话读取器。ACP 的 hub 在配对之后才建出来，不能只靠 init 里的那一批。
     public func register(reader: any MessageReader) {
         readers[reader.kind] = reader
@@ -159,17 +199,41 @@ public actor CommandDispatcher {
     /// 去重表里当前记着多少条命令。可能短暂超过上限：还在执行的命令不许被挤掉。
     public var rememberedCommandCount: Int { entries.count }
 
-    /// 执行一条命令并给出回执。永不抛错、永不崩溃：连接器抛什么都会变成 `ok:false`。
+    /// 执行一条经 Relay 来的命令并给出回执。永不抛错、永不崩溃：连接器抛什么都会变成 `ok:false`。
     public func handle(_ command: Command) async -> CommandResult {
         // 路由之前先认人。Relay 按 agentId 投递，但迟到的帧、离线队列与将来的 bug 都可能把别人的命令
         // 送到这里；未配对时 agentId 是空串，任何命令都不该被执行。
         let agentId = await store.identity.agentId
-        guard command.agentId == agentId else {
+        // 空串要单独挡：没配对时连接器也可能在跑（桌面对话），两边都是空串不能算对上了。
+        guard !agentId.isEmpty, command.agentId == agentId else {
             Self.log.warning("拒绝目标不是本机的命令：\(command.id, privacy: .public)")
             return CommandResult(commandId: command.id, ok: false, error: "命令的目标电脑不是本机",
                                  taskId: Self.targetTaskId(command), finishedAt: timestamp())
         }
+        return await perform(command, input: CommandInput(origin: .phone))
+    }
 
+    /// 电脑上的对话页直接下发的命令。和手机的命令进同一张去重表、走同一条执行路径，只有两处不同：
+    /// - `agentId` 由这里盖上当前值，调用方不必知道——没配对时它是空串，配对、解除配对时还会变；
+    /// - 图片就在本机，直接给文件，不经 Relay（`attachments` 忽略）。
+    ///
+    /// 目标会话已经不在列表里（7 天没动静）时，先按索引把它放回来再执行，见 `restore(_:)`。
+    ///
+    /// `profile` 只对 `startTask` 有意义：这条会话的角色设定。之后的续聊由 `SessionProfileProviding` 按 id 给。
+    public func handleLocal(_ command: Command, images: [URL] = [], profile: SessionProfile? = nil) async -> CommandResult {
+        var stamped = command
+        stamped.agentId = await store.identity.agentId
+        return await perform(stamped, input: CommandInput(origin: .desktop, images: images, profile: profile))
+    }
+
+    /// 命令从哪来、随它来的本机图片。
+    private struct CommandInput: Sendable {
+        var origin: CommandOrigin
+        var images: [URL] = []
+        var profile: SessionProfile?
+    }
+
+    private func perform(_ command: Command, input: CommandInput) async -> CommandResult {
         if let entry = entries[command.id] {
             Self.log.info("命令 \(command.id, privacy: .public) 重复到达，沿用第一次的结果")
             // 注意：这里 await 的可能是一条还在执行的命令，重复方会一直等到它出结果。
@@ -183,7 +247,7 @@ public actor CommandDispatcher {
                 return CommandResult(commandId: command.id, ok: false, error: "分发器已经停止",
                                      finishedAt: ProtocolJSON.timestamp())
             }
-            let result = await self.execute(command)
+            let result = await self.execute(command, input: input)
             await self.markFinished(command.id)
             return result
         }
@@ -221,7 +285,7 @@ public actor CommandDispatcher {
 
     // MARK: - 执行
 
-    private func execute(_ command: Command) async -> CommandResult {
+    private func execute(_ command: Command, input: CommandInput) async -> CommandResult {
         // setConnectorEnabled 不经连接器：开关与随之而来的全量快照都归 TaskStore。同一个 Agent 正在重启、启停时
         // 不叠加（协议 3.9）：重启做完会把它重新启用，中途关掉的开关等于白关。
         if command.kind == .setConnectorEnabled {
@@ -251,6 +315,21 @@ public actor CommandDispatcher {
                                      finishedAt: timestamp())
             }
         }
+        // teamAction 只动看板，不对应哪条任务：不带 taskId，失败也不查目录与系统授权。
+        if command.kind == .teamAction {
+            do {
+                guard let payload = command.teamAction else { throw DispatchFailure("缺少 teamAction 载荷") }
+                guard let teamActions else { throw DispatchFailure("这台电脑不支持从手机操作看板") }
+                try await teamActions(payload)
+                return CommandResult(commandId: command.id, ok: true, finishedAt: timestamp())
+            } catch {
+                let message = Self.describe(error)
+                // 里面可能有卡片内容，日志里不公开。
+                Self.log.error("命令 \(command.id, privacy: .public) 失败：\(message, privacy: .private)")
+                return CommandResult(commandId: command.id, ok: false, error: Self.truncate(message),
+                                     finishedAt: timestamp())
+            }
+        }
         let inspectionGeneration = systemPermissionGeneration
         do {
             // fetchChanges 的回执要多带一个产物 id，单独走。
@@ -272,7 +351,7 @@ public actor CommandDispatcher {
                 return CommandResult(commandId: command.id, ok: true, finishedAt: timestamp(),
                                      artifactId: artifact.id)
             }
-            let accepted = try await run(command)
+            let accepted = try await runRecordingOrigin(command, input: input)
             if let taskId = accepted.taskId, let endsBefore = accepted.botbusTurnEndsBefore {
                 await store.markBotBusTurn(taskId, endsBefore: endsBefore)
             }
@@ -287,7 +366,8 @@ public actor CommandDispatcher {
                 Self.log.error("命令 \(command.id, privacy: .public) 失败：\(message, privacy: .public)")
             }
             var result = CommandResult(commandId: command.id, ok: false, error: Self.truncate(message),
-                                       taskId: failure?.taskId ?? Self.targetTaskId(command), finishedAt: timestamp())
+                                       taskId: failure?.taskId ?? (error as? ConnectorError)?.runningTaskId ?? Self.targetTaskId(command),
+                                       finishedAt: timestamp())
             // 协议 3.7：连接器认出了原因就用它的；没认出、又不是分发器自己的检查拒掉的新建 / 续聊，进程由 BotBus 起时
             // 读一次项目目录。除了连接器的错误，图片下载、建 worktree 失败也走到这里：读一次无害，只有目录真的不在、
             // 真的读不了时才给结论。
@@ -402,8 +482,39 @@ public actor CommandDispatcher {
         return target.path
     }
 
+    /// 跑一条命令，并把「哪一端发的」记进索引（`ConversationArchive`）。只有新建与续聊算说了一句话。
+    private func runRecordingOrigin(_ command: Command, input: CommandInput) async throws -> RunResult {
+        guard command.kind == .startTask || command.kind == .followUp else { return try await run(command, input: input) }
+        let sentAt = now()
+        let desktop = input.origin == .desktop
+        if desktop { await store.beginDesktopStart() }
+        let result: RunResult
+        do {
+            result = try await run(command, input: input)
+        } catch {
+            if desktop { await store.endDesktopStart([]) }
+            throw error
+        }
+        let previous = command.followUp?.taskId
+        if desktop {
+            // 续聊原来的会话不算新开；分支出来的才算。
+            await store.endDesktopStart(result.taskId.flatMap { $0 == previous ? nil : [$0] } ?? [])
+        }
+        guard let conversations = store.conversations, let taskId = result.taskId else { return result }
+        if let previous, previous != taskId { conversations.branch(from: previous, to: taskId) }
+        if previous != taskId { conversations.noteStarted(taskId, by: input.origin) }
+        conversations.noteSent(taskId, text: command.startTask?.prompt ?? command.followUp?.prompt ?? "",
+                               from: input.origin, at: sentAt)
+        // 任务多半已经先写进 store 了，那时它还不在索引里：补上标题与目录。
+        if let task = await store.task(id: taskId) { conversations.refresh(from: task) }
+        await store.conversationIndexChanged([previous, taskId].compactMap { $0 })
+        return result
+    }
+
     /// 成功时返回受影响的 taskId（见 `RunResult`）。抛出的一切由 `execute` 兜住。
-    private func run(_ command: Command) async throws -> RunResult {
+    private func run(_ command: Command, input: CommandInput) async throws -> RunResult {
+        // `TaskStore.setSessionApproval` 要够得着正在跑的那一轮；轮次都从这里起，跑起来之前装上就不会漏。
+        await store.setSessionApprovalObserver { [weak self] in await self?.approvalModesChanged() }
         switch command.kind {
         case .startTask:
             guard let payload = command.startTask else { throw DispatchFailure("缺少 startTask 载荷") }
@@ -424,12 +535,17 @@ public actor CommandDispatcher {
             // 协议 3.2：手机选了模型，这个 agent 却没报可选模型（ACP、Hermes 这些）——在下载图、建目录之前就拒掉。
             let selection = ModelSelection(payload)
             if !selection.isEmpty, target != nil || store.connectors.models(for: kind) == nil {
-                throw DispatchFailure("这个 agent 不能从手机选模型")
+                throw DispatchFailure("这个 agent 不能选模型")
+            }
+            if input.profile != nil, target != nil || !connector.supportsSessionProfile {
+                throw DispatchFailure("这个 agent 不支持会话设定")
             }
             // 协议 3.3：自动批准只有报了 `canAutoApprove` 的 agent 收，「不在项目中」也开不了——同样在下载图、建目录之前拒。
             if let autoApprove = payload.autoApprove {
-                guard kind.supportsAutoApprove else { throw DispatchFailure("这个 agent 不支持自动批准") }
-                if autoApprove, payload.newProject == nil,
+                guard kind.supportsAutoApprove, kind.supportsAutoEdit || payload.autoEdit != true else {
+                    throw DispatchFailure("这个 agent 不支持自动批准")
+                }
+                if autoApprove || payload.autoEdit == true, payload.newProject == nil,
                    await store.autoApproveProject(forWorkingDirectory: payload.projectPath) == nil {
                     throw DispatchFailure("不在项目中的会话不能开自动批准")
                 }
@@ -442,7 +558,7 @@ public actor CommandDispatcher {
             }
             // 先找连接器再下载：连接器停用、来源不收图时都不白下一趟图。下载也排在建新项目文件夹之前，
             // 图取不下来时不留空目录。
-            let images = try await receiveImages(command, payload.attachments, kind: kind)
+            let images = try await receiveImages(command, payload.attachments, kind: kind, input: input)
             var projectPath = payload.projectPath
             if let name = payload.newProject {
                 // 协议 2.6：先在存放目录下建好新项目的文件夹，再在里面开始。连接器可用才建，免得留下空目录。
@@ -476,7 +592,7 @@ public actor CommandDispatcher {
             // 协议 3.3：设置在第一轮开始之前落地（落盘 + 快照），启动失败也不回滚。新项目作用在刚建的文件夹上。
             if let autoApprove = payload.autoApprove,
                let project = await store.autoApproveProject(forWorkingDirectory: projectPath) {
-                await store.setAutoApprove(autoApprove, project: project)
+                await setApprovalMode(.init(autoApprove: autoApprove, autoEdit: payload.autoEdit), project: project)
             }
             // 协议 3.4：手机要在 worktree 里跑。建不了（不是 git 仓库、没有提交、detached HEAD）就照旧在原目录跑；
             // 排在下载图、建新项目文件夹之后：前面失败时不留下没人用的 worktree。
@@ -504,11 +620,11 @@ public actor CommandDispatcher {
                                                                prompt: payload.prompt, images: images)
                 } else {
                     outcome = try await connector.start(projectPath: projectPath, prompt: payload.prompt, images: images,
-                                                        selection: selection)
+                                                        selection: selection, profile: input.profile)
                 }
             } catch {
-                // 连接器没起来：刚建的 worktree 没人用，删掉，不留空目录与分支。
-                if let worktree { await worktrees?.discard(worktree) }
+                // 连接器没起来：刚建的 worktree 没人用，删掉，不留空目录与分支。没能确认停下的除外：agent 可能还在里面。
+                if let worktree, (error as? ConnectorError)?.mayStillBeRunning != true { await worktrees?.discard(worktree) }
                 throw error
             }
             let taskId = try normalized(outcome.taskId, kind: kind)
@@ -520,6 +636,7 @@ public actor CommandDispatcher {
                              botbusTurnEndsBefore: outcome.runsUnderBotBus && connector.runsUnderBotBus ? 0 : nil)
         case .followUp:
             guard let payload = command.followUp else { throw DispatchFailure("缺少 followUp 载荷") }
+            if input.origin == .desktop { try await restore(payload.taskId) }
             // 协议 2.7：worktree 里的会话只在原来的 worktree 里续聊。它已经被删掉时直接说清楚，
             // 不退回主仓库——那样改动会落进主工作区，和用户在桌面上的预期不一样。
             if let worktree = await store.task(id: payload.taskId)?.worktreePath,
@@ -531,11 +648,18 @@ public actor CommandDispatcher {
             // 不在这里报，由 `onTask` 给出「本机没有这个任务」。
             var autoApproveProject: String?
             if let autoApprove = payload.autoApprove, let task = await store.task(id: payload.taskId) {
-                guard ConnectorKind(task.source)?.supportsAutoApprove == true else {
+                guard let kind = ConnectorKind(task.source), kind.supportsAutoApprove,
+                      kind.supportsAutoEdit || payload.autoEdit != true else {
                     throw DispatchFailure("这个 agent 不支持自动批准", taskId: payload.taskId)
                 }
-                if task.outsideProject == true {
-                    if autoApprove { throw DispatchFailure("不在项目中的会话不能开自动批准", taskId: payload.taskId) }
+                // 会话有自己的审批方式时，改项目的既对它不生效，又把放权漏给同项目的其他对话。
+                // 先于「不在项目中」看：手机把盖章的那一档原样带回来，不能算作要开自动批准。
+                if let own = await store.sessionApproval(taskId: payload.taskId) {
+                    guard own == ApprovalMode(autoApprove: autoApprove, autoEdit: payload.autoEdit) else {
+                        throw DispatchFailure("这个会话有自己的审批方式，不能在这里改", taskId: payload.taskId)
+                    }
+                } else if task.outsideProject == true {
+                    if autoApprove || payload.autoEdit == true { throw DispatchFailure("不在项目中的会话不能开自动批准", taskId: payload.taskId) }
                 } else {
                     autoApproveProject = task.projectPath
                 }
@@ -544,10 +668,10 @@ public actor CommandDispatcher {
             let turn = try await onTask(payload.taskId) { connector in
                 // 连接器可用、任务在本机之后、这一轮开始之前落地；这一轮失败也不回滚。
                 if let autoApprove = payload.autoApprove, let project = autoApproveProject {
-                    await self.store.setAutoApprove(autoApprove, project: project)
+                    await self.setApprovalMode(.init(autoApprove: autoApprove, autoEdit: payload.autoEdit), project: project)
                 }
                 // 下载放在 onTask 里：失败时由它交还所有权、带上 taskId。
-                let images = try await self.receiveImages(command, payload.attachments, kind: connector.kind)
+                let images = try await self.receiveImages(command, payload.attachments, kind: connector.kind, input: input)
                 // 协议 3.7：紧挨着调连接器读，之后结束的才可能是这一轮。
                 endsBefore = await self.store.turnEndCount(payload.taskId)
                 return try await connector.followUp(taskId: payload.taskId, prompt: payload.prompt, images: images,
@@ -558,9 +682,20 @@ public actor CommandDispatcher {
             return RunResult(taskId: turn.taskId, botbusTurnEndsBefore: turn.runsUnderBotBus ? before : nil)
         case .approve:
             guard let payload = command.approve else { throw DispatchFailure("缺少 approve 载荷") }
+            // 宿主自己挂的审批（读取登录凭证）：连接器不知道它，在这里就地回答。
+            if payload.requestId.hasPrefix(TaskStore.hostRequestPrefix) {
+                let always = ApprovalGrant.isRequested(ApprovalGrant.answers(for: payload))
+                let decision: TaskStore.HostDecision = payload.decision == .deny ? .deny : always ? .allowAlways : .allow
+                guard await store.resolveHostRequest(taskId: payload.taskId, requestId: payload.requestId,
+                                                     decision: decision) else {
+                    throw DispatchFailure("这条审批已经处理过，或者那一轮已经结束了", taskId: payload.taskId)
+                }
+                return RunResult(taskId: payload.taskId)
+            }
             return RunResult(taskId: try await onTask(payload.taskId) { connector in
                 try await connector.approve(taskId: payload.taskId, requestId: payload.requestId,
-                                            decision: payload.decision, answers: payload.answers)
+                                            decision: payload.decision,
+                                            answers: ApprovalGrant.answers(for: payload))
             }.taskId)
         case .interrupt:
             guard let payload = command.interrupt else { throw DispatchFailure("缺少 interrupt 载荷") }
@@ -579,6 +714,7 @@ public actor CommandDispatcher {
             guard let payload = command.deleteTask else { throw DispatchFailure("缺少 deleteTask 载荷") }
             let id = payload.taskId
             if await store.isHidden(id) { return RunResult(taskId: id) }
+            if input.origin == .desktop { try await restore(id) }
             guard let task = await store.task(id: id) else { throw DispatchFailure("本机没有这个会话", taskId: id) }
             guard !Self.isBusy(task.status), activeTaskCommands[id] == nil, !isMerging(taskId: id, workingDirectory: task.workingDirectory), !deletingTasks.contains(id) else {
                 throw DispatchFailure("会话还在进行中，等它停下来再删除", taskId: id)
@@ -597,11 +733,12 @@ public actor CommandDispatcher {
         case .removeProject:
             guard let payload = command.removeProject else { throw DispatchFailure("缺少 removeProject 载荷") }
             try await store.removeProject(path: payload.projectPath)
+            await projectRemovalObserver?(PlatformPath.canonical(payload.projectPath))
             return RunResult()
         case .mergeWorktree:
             guard let payload = command.mergeWorktree else { throw DispatchFailure("缺少 mergeWorktree 载荷") }
             return RunResult(taskId: try await mergeWorktree(payload))
-        case .setConnectorEnabled, .restartConnector, .fetchChanges, .remoteControl:
+        case .setConnectorEnabled, .restartConnector, .fetchChanges, .remoteControl, .teamAction:
             return RunResult() // 走不到：execute 已经先分出去了。
         }
     }
@@ -610,7 +747,11 @@ public actor CommandDispatcher {
     /// 来源不收图（`ConnectorKind.acceptsImages`）时直接失败、不下载——下下来也只会被连接器拒掉。
     /// 失败文案由 `AttachmentInboxError` 给（「图片下载失败：…」），`describe` 原样取用。
     private func receiveImages(_ command: Command, _ attachments: [MessageAttachment]?,
-                               kind: ConnectorKind) async throws -> [URL] {
+                               kind: ConnectorKind, input: CommandInput) async throws -> [URL] {
+        if input.origin == .desktop {
+            guard input.images.isEmpty || kind.acceptsImages else { throw DispatchFailure("这个 Agent 暂不支持发图") }
+            return input.images
+        }
         guard let attachments, !attachments.isEmpty else { return [] }
         guard kind.acceptsImages else { throw DispatchFailure("这个 Agent 暂不支持发图") }
         guard let inbox else { throw DispatchFailure("本机无法接收图片") }
@@ -628,6 +769,85 @@ public actor CommandDispatcher {
         let limit = min(payload.limit ?? TaskMessages.maxMessages, TaskMessages.maxMessages)
         let (entries, hasMore) = try await reader.entries(taskId: payload.taskId, limit: limit)
         await publish(entries, hasMore: hasMore, taskId: payload.taskId, kind: kind, reader: reader, limit: limit)
+    }
+
+    /// 把一条已经不在列表里的旧会话放回 `TaskStore` 与连接器，之后就能照常续聊、删除。还在列表里的什么都不做。
+    ///
+    /// 观察者与连接器都只看最近 7 天，而桌面的对话一直列着。工作目录以 agent 自己的记录为准，读不到才用索引里
+    /// 缓存的；两边都没有就报错，绝不猜一个目录去跑。
+    private func restore(_ taskId: String) async throws {
+        guard await store.task(id: taskId) == nil, !(await store.isHidden(taskId)) else { return }
+        guard let record = store.conversations?.record(taskId) else { return }
+        let (kind, reader) = try messageReader(for: taskId)
+        let connector = try self.connector(for: kind)
+        var task: TaskRecord
+        if let summary = try await reader.summary(taskId: taskId) {
+            task = summary
+        } else if let cached = record.cachedTask(status: .idle) {
+            task = cached
+        } else {
+            throw DispatchFailure("找不到这个会话原来的项目目录，没法接着聊", taskId: taskId)
+        }
+        guard !task.workingDirectory.isEmpty else {
+            throw DispatchFailure("找不到这个会话原来的项目目录，没法接着聊", taskId: taskId)
+        }
+        // 读盘期间它可能自己回来了：以更新的那份为准。
+        guard await store.task(id: taskId) == nil else { return }
+        task.status = .idle
+        try await connector.restore(task)
+        // 先认领再写入：只读观察没报这个 id，不认领下一轮对账就又把它摘了。写完交还，留一段交接宽限给续聊。
+        await store.claimLive(taskId)
+        if await store.task(id: taskId) == nil { await store.upsert(task, notify: false) }
+        if !connector.keepsOwnershipOfIdleTasks { await store.releaseLive(taskId) }
+    }
+
+    // MARK: - 电脑上的对话页读记录
+
+    /// 直接读本机记录给电脑上的对话页看。和 `fetchMessages` 的区别：不发事件（那会经 Relay 发给手机）、
+    /// 不上传图片（只给来源），条数由调用方定、往上翻时要得更多。
+    public func localTranscript(taskId: String, limit: Int) async throws -> LocalTranscriptPage {
+        let (_, reader) = try messageReader(for: taskId)
+        let (entries, hasMore) = try await reader.entries(taskId: taskId, limit: limit)
+        let directory = await store.task(id: taskId)?.workingDirectory
+            ?? store.conversations?.record(taskId)?.workingDirectory
+        let origins = store.conversations?.record(taskId)?.origins(of: entries.map(\.message)) ?? [:]
+        let items = entries.map { entry -> LocalMessage in
+            var message = entry.message
+            if message.role == .agent, !entry.pathCandidates.isEmpty, let directory, !directory.isEmpty {
+                let files = TranscriptFileRefs.resolve(entry.pathCandidates, projectPath: directory)
+                if !files.isEmpty { message.files = files }
+            }
+            // 读取器不出空消息，唯一的例外是纯图消息，图就在 `images` 里。
+            return LocalMessage(message: message, images: entry.images, sentFrom: origins[message.id])
+        }
+        return LocalTranscriptPage(messages: items, hasMore: hasMore)
+    }
+
+    /// 按 id 读一个会话的概要（标题、目录、最后动静），不看 7 天的窗口。读不到是 nil。
+    public func localSummary(taskId: String) async -> TaskRecord? {
+        guard let (_, reader) = try? messageReader(for: taskId) else { return nil }
+        return try? await reader.summary(taskId: taskId)
+    }
+
+    /// 桌面对话页看这条对话的目录里改了什么。规则与 `fetchChanges` 相同，只是不上传；7 天以前的对话照样能看。
+    public func localChanges(taskId: String) async throws -> WorkingChanges {
+        let (changes, directory, managed) = try await changesTarget(taskId, includesArchived: true)
+        do {
+            return try await changes.read(directory: directory, worktree: managed)
+        } catch {
+            throw DispatchFailure(Self.describe(error), taskId: taskId)
+        }
+    }
+
+    /// 桌面开新对话时，这个目录能不能放进新的 worktree 里跑。
+    public func localCanCreateWorktree(in directory: String) async -> Bool {
+        await worktrees?.canCreate(from: directory) ?? false
+    }
+
+    /// 桌面输入框里打 `/` 能选的命令。停用的、本机没有的 agent 是空的。
+    public func localCommands(for kind: ConnectorKind, workingDirectory: String) async -> [AgentCommand] {
+        guard store.connectors.isEnabled(kind), let connector = connectors[kind] else { return [] }
+        return await connector.commands(workingDirectory: workingDirectory)
     }
 
     /// 读对话记录前的三道关：认得出来源、本机有读取器、来源没被停用。`fetchMessages` 与 `fetchFile` 共用。
@@ -699,31 +919,40 @@ public actor CommandDispatcher {
     /// 「不在项目中」的会话没有项目可看，直接拒绝。BotBus 从手机开的 worktree 会话（协议 3.4）看整个 worktree：
     /// 合并压的是整个 worktree，子目录项目也不能只给看子目录——看到的就是会合进去的。
     private func fetchChanges(_ payload: Command.FetchChanges) async throws -> String? {
-        let taskId = payload.taskId
+        let (changes, directory, managed) = try await changesTarget(payload.taskId)
+        do {
+            return try await changes.upload(directory: directory, worktree: managed)
+        } catch {
+            throw DispatchFailure(Self.describe(error), taskId: payload.taskId)
+        }
+    }
+
+    /// 看哪个目录、和什么比。`fetchChanges` 与 `localChanges` 共用。
+    private func changesTarget(_ taskId: String, includesArchived: Bool = false) async throws
+        -> (changes: any WorkingChangesUploading, directory: String, worktree: ManagedWorktree?) {
         guard let source = TaskSource(taskId: taskId), let kind = ConnectorKind(source) else {
             throw DispatchFailure("无法识别的任务 id：\(taskId)", taskId: taskId)
         }
         guard store.connectors.isEnabled(kind) else {
             throw DispatchFailure("\(kind.rawValue) 连接器已停用", taskId: taskId)
         }
-        guard let task = await store.task(id: taskId) else {
+        let task = await store.task(id: taskId)
+        // 7 天没动静的不在 store 里，索引还记着它的目录。只给桌面：手机只看得到 store 里的。
+        let archived = includesArchived ? store.conversations?.record(taskId)?.workingDirectory : nil
+        guard let workingDirectory = task?.workingDirectory ?? archived else {
             throw DispatchFailure("本机没有这个任务：\(taskId)", taskId: taskId)
         }
-        guard task.outsideProject != true else {
+        guard task?.outsideProject != true else {
             throw DispatchFailure("这个会话不在项目中，没有可看的改动", taskId: taskId)
         }
         guard let changes else { throw DispatchFailure("本机无法读取改动", taskId: taskId) }
         // 协议 3.4：手机开的 worktree 会话按 merge-base 比较、报 `mergeTarget`，范围是整个 worktree；
         // 别的目录照旧在工作目录里和 HEAD 比。
-        let managed = await worktrees?.worktree(containing: task.workingDirectory)
-        guard let directory = TranscriptFileRefs.projectRoot(managed?.path ?? task.workingDirectory) else {
+        let managed = await worktrees?.worktree(containing: workingDirectory)
+        guard let directory = TranscriptFileRefs.projectRoot(managed?.path ?? workingDirectory) else {
             throw DispatchFailure("这个任务的目录已经不在了，或者不能读取", taskId: taskId)
         }
-        do {
-            return try await changes.upload(directory: directory, worktree: managed)
-        } catch {
-            throw DispatchFailure(Self.describe(error), taskId: taskId)
-        }
+        return (changes, directory, managed)
     }
 
     /// 手机「合并到 <分支> 并结束会话」（协议 3.4）：squash 合并回建 worktree 时的检出分支，删 worktree 与分支，
@@ -739,18 +968,21 @@ public actor CommandDispatcher {
         guard store.connectors.isEnabled(kind) else {
             throw DispatchFailure("\(kind.rawValue) 连接器已停用", taskId: taskId)
         }
-        guard let task = await store.task(id: taskId) else {
+        let task = await store.task(id: taskId)
+        // 7 天没动静的不在 store 里，桌面的列表还有它：目录与标题从索引拿，照样能合并。
+        let archived = store.conversations?.record(taskId)
+        guard let workingDirectory = task?.workingDirectory ?? archived?.workingDirectory else {
             // 已经合并并隐藏过：多半是回执没送到、手机换了个 id 重发。做完了就是做完了，照样回成功。
             if await store.isHidden(taskId) { return taskId }
             throw DispatchFailure("本机没有这个任务：\(taskId)", taskId: taskId)
         }
-        guard let worktrees, let managed = await worktrees.worktree(containing: task.workingDirectory) else {
-            throw DispatchFailure("这个会话不是从手机开的 worktree，没法合并", taskId: taskId)
+        guard let worktrees, let managed = await worktrees.worktree(containing: workingDirectory) else {
+            throw DispatchFailure("这个会话的 worktree 不是 BotBus 开的，没法合并", taskId: taskId)
         }
         // 同一个 worktree 里可能挂着好几条会话（Claude 在桌面会话上续聊会分支出新 session、电脑上又接着开了一条），
         // 哪条还在进行中、哪条有命令在跑都不行：合并会把它们脚下的目录删掉。
         let sessions = await store.tasks(workingIn: managed)
-        guard !Self.isBusy(task.status), !sessions.contains(where: { Self.isBusy($0.status) }) else {
+        guard !(task.map { Self.isBusy($0.status) } ?? false), !sessions.contains(where: { Self.isBusy($0.status) }) else {
             throw DispatchFailure("会话还在进行中，等它停下来再合并", taskId: taskId)
         }
         let related = Set(sessions.map(\.id)).union([taskId])
@@ -771,7 +1003,7 @@ public actor CommandDispatcher {
         }
         let outcome: WorktreeMergeOutcome
         do {
-            outcome = try await worktrees.mergeAndRemove(managed, message: task.title)
+            outcome = try await worktrees.mergeAndRemove(managed, message: archived?.customTitle ?? task?.title ?? archived?.title ?? managed.branch)
         } catch {
             throw DispatchFailure(Self.describe(error), taskId: taskId)
         }
@@ -1020,7 +1252,7 @@ public actor CommandDispatcher {
         case .mergeWorktree: command.mergeWorktree?.taskId
         case .deleteTask: command.deleteTask?.taskId
         case .removeProject: nil
-        case .startTask, .setConnectorEnabled, .restartConnector, .remoteControl: nil
+        case .startTask, .setConnectorEnabled, .restartConnector, .remoteControl, .teamAction: nil
         }
     }
 

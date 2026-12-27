@@ -52,6 +52,11 @@ enum ClaudeModels {
     /// 本机 `claude --help` 里 `--effort` 列出的档位。CLI 没装、`--help` 失败或没有列出档位时是 nil，
     /// 连接器就不报 models，避免手机展示不可用的选择。
     static func efforts(forBinary binary: String?) -> [String]? {
+        help(forBinary: binary).flatMap(efforts(inHelp:))
+    }
+
+    /// `claude --help` 的全文。连接器按它决定能用哪些参数：老版本遇到不认识的参数直接退出。
+    static func help(forBinary binary: String?) -> String? {
         guard let binary else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
@@ -71,9 +76,8 @@ enum ClaudeModels {
         try? output.fileHandleForReading.close()
         process.waitUntilExit()
         timeout.cancel()
-        guard process.terminationStatus == 0,
-              let help = String(data: data, encoding: .utf8) else { return nil }
-        return efforts(inHelp: help)
+        guard process.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     /// `--effort <level>` 那一项的说明可能折到下一行（新版按 80 列排，档位单独一行），续行一起读：
@@ -110,10 +114,22 @@ enum ClaudeModels {
     /// 探测本身会触发用户配的 SessionStart / SessionEnd hook，所以带一份只写了 `disableAllHooks` 的临时设置文件
     /// （用文件而不是命令行上的 JSON：Windows 上经 `.cmd` 包装时引号会被吃掉）。应答到了就关 stdin、
     /// 还活着就终止，然后**等它真的退出**才返回（实测 claude 收尾要 1 秒左右；`exitGrace` 秒还不退就强制结束）。
-    /// 不能拿到答案就返回：`Process` 在子进程还活着时被释放，同一个进程里之后别处的 `waitUntilExit()`
-    /// 会永远等不到退出（连接器的完整测试里，排在后面的 Dsh 真 node 解码就这样卡死过）。
+    /// 不能拿到答案就返回：子进程还在收尾，临时设置文件就被删了，每问一次还多留一个没人管的进程。
     /// 问不到（老版本不报 `models`、起不来、超时）返回 nil，调用方退回写死的别名。
-    static func list(binary: String, timeout: TimeInterval = listTimeout, exitGrace: TimeInterval = 5) async -> [ClaudeListedModel]? {
+    static func list(binary: String, environment extra: [String: String] = [:],
+                     timeout: TimeInterval = listTimeout, exitGrace: TimeInterval = 5) async -> [ClaudeListedModel]? {
+        let models = await initialize(binary: binary, environment: extra, timeout: timeout, exitGrace: exitGrace,
+                                      parse: initializeModels(inLine:))
+        return models.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// `list` 与 `ClaudeCommands.list` 共用的那一趟：起进程、发 `initialize`、用 `parse` 认出应答那一行，等它退出。
+    /// `directory` 是进程的工作目录：命令列表里有项目自己的命令，要在项目里问；模型列表与目录无关。
+    static func initialize<Answer: Sendable>(
+        binary: String, environment extra: [String: String], directory: URL = FileManager.default.temporaryDirectory,
+        arguments: [String] = [], timeout: TimeInterval, exitGrace: TimeInterval = 5,
+        parse: @escaping @Sendable (Data) -> Answer?
+    ) async -> Answer? {
         let settings = FileManager.default.temporaryDirectory
             .appendingPathComponent("botbus-claude-models-\(UUID().uuidString).json")
         guard (try? Data(#"{"disableAllHooks":true}"#.utf8).write(to: settings, options: .atomic)) != nil else { return nil }
@@ -122,9 +138,9 @@ enum ClaudeModels {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                             "--settings", settings.path]
-        process.environment = ClaudeConnector.environment(adding: [:])
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+                             "--settings", settings.path] + arguments
+        process.environment = ClaudeConnector.environment(adding: extra)
+        process.currentDirectoryURL = directory
         let output = Pipe()
         let input = Pipe()
         process.standardOutput = output
@@ -146,7 +162,7 @@ enum ClaudeModels {
 
         let reading = output.fileHandleForReading
         let lines = LineCollector()
-        let answer = OneShotContinuation<[ClaudeListedModel]?>()
+        let answer = OneShotContinuation<Answer?>()
         reading.portableReadabilityHandler = { handle in
             let chunk = handle.availableData
             // EOF：没答就退出了（没登录、不认这些参数）。
@@ -155,15 +171,15 @@ enum ClaudeModels {
                 return
             }
             for line in lines.append(chunk) {
-                if let models = initializeModels(inLine: line) { answer.resume(returning: models) }
+                if let parsed = parse(line) { answer.resume(returning: parsed) }
             }
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { answer.resume(returning: nil) }
         channel.send(listRequest)
-        let models = (try? await answer.value()) ?? nil
+        let result = (try? await answer.value()) ?? nil
         reading.finishPortableReading()
         channel.close()
-        // 等它真的退出再返回：不等的话 `Process` 在子进程还活着时就释放了，每问一次留下一个没人收的子进程。
+        // 等它真的退出再返回：不等的话每问一次就留下一个没人管的子进程。
         // SIGTERM 可以被忽略，`exitGrace` 秒后强制结束，保证这里一定返回。
         if process.isRunning { process.terminate() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + exitGrace) {
@@ -175,7 +191,7 @@ enum ClaudeModels {
             #endif
         }
         try? await exited.value()
-        return models.flatMap { $0.isEmpty ? nil : $0 }
+        return result
     }
 
     static var listRequest: Data {
@@ -185,12 +201,16 @@ enum ClaudeModels {
     /// stdout 的一行是不是我们那条 `initialize` 的应答；是就解出模型列表（应答里没有 `models` 时是空数组——
     /// 老版本，不用再等），别的行（hook 事件、别的控制消息）是 nil。
     static func initializeModels(inLine line: Data) -> [ClaudeListedModel]? {
+        initializeAnswer(inLine: line).map { listed($0["models"] as? [[String: Any]] ?? []) }
+    }
+
+    /// 我们那条 `initialize` 的应答正文；别的行是 nil。
+    static func initializeAnswer(inLine line: Data) -> [String: Any]? {
         guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               object["type"] as? String == "control_response",
               let response = object["response"] as? [String: Any],
               response["request_id"] as? String == listRequestID else { return nil }
-        let models = (response["response"] as? [String: Any])?["models"] as? [[String: Any]] ?? []
-        return listed(models)
+        return response["response"] as? [String: Any] ?? [:]
     }
 
     /// `initialize` 应答的 `models` 换成手机认的选项，顺序照旧。

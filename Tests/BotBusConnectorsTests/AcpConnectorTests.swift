@@ -48,6 +48,32 @@ final class AcpConnectorTests: XCTestCase {
         XCTAssertTrue(envNames.contains(AgentToolsInjection.taskTokenVariable))
     }
 
+    /// 自动批准的项目里，BotBus 拉起的那一轮直接放行，挑「一次」的那项，不挂卡片。
+    func testAutoApprovedTurnNeverAsks() async throws {
+        // 临时目录在 Linux 上就是 /tmp，算「不在项目中」；要在它下面另建一个才是项目。
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("acp-auto-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let project = directory.path
+        let behavior = FakeAcpBehavior()
+        let answer = Locked<JSONValue>(.null)
+        behavior.onPrompt = { agent, sessionId in
+            let result = try await agent.request("session/request_permission", params: [
+                "sessionId": .string(sessionId),
+                "toolCall": ["toolCallId": "call-1", "title": "npm test", "kind": "execute"],
+                "options": [["optionId": "always", "name": "总是", "kind": "allow_always"],
+                            ["optionId": "once", "name": "一次", "kind": "allow_once"]],
+            ])
+            answer.withLock { $0 = result }
+            return "end_turn"
+        }
+        let h = await AcpHarness.make(behavior: behavior)
+        await h.store.setApprovalMode(.all, project: project)
+        let outcome = try await h.connector.start(projectPath: project, prompt: "跑测试", images: [])
+        await assertEventually { await h.task(outcome.taskId)?.status == .completed }
+        XCTAssertEqual(answer.withLock { $0 }, ["outcome": ["outcome": "selected", "optionId": "once"]])
+    }
+
     func testPermissionRoundTrip() async throws {
         let behavior = FakeAcpBehavior()
         let answer = Locked<JSONValue>(.null)
@@ -345,7 +371,7 @@ final class AcpConnectorTests: XCTestCase {
             _ = try await h.connector.start(projectPath: project, prompt: "x", images: [])
             XCTFail("应当失败")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("没法从手机新建任务"))
+            XCTAssertTrue(error.localizedDescription.contains("没法新建任务"))
         }
         XCTAssertEqual(h.queue.requests.withLock { $0.count }, 0)
     }

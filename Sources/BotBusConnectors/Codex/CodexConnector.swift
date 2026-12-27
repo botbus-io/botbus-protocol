@@ -9,9 +9,8 @@ import BotBusConnectorKit
 /// `FileChangeApprovalDecision` 的全集（另外几个带载荷的变体是 execpolicy / 网络策略修正，本版本不产生）。
 ///
 /// 协议层的 `Command.Approve.Decision` 只有 `allow` / `deny` 两档——手机上就两个按钮——
-/// 所以映射是收敛的：`allow → accept`、`deny → decline`。
-/// `acceptForSession` 与 `cancel` 留给将来 UI 长出"本次会话都允许"与"撤销整轮"时使用，
-/// 它们的编码与作用域在这里已经定义好，接上去只要多两个按钮。
+/// 所以映射是收敛的：`allow → accept`、`deny → decline`。电脑上的对话页选「以后都允许」时是
+/// `acceptForSession`（`ApprovalGrant.conversation`）；`cancel` 留给将来的"撤销整轮"。
 public enum CodexApprovalDecision: String, Hashable, Sendable, CaseIterable {
     case accept
     case acceptForSession
@@ -46,8 +45,8 @@ public enum CodexApprovalDecision: String, Hashable, Sendable, CaseIterable {
 /// - **命令返回 ≠ 轮次结束**。四条命令一律返回 `retainsLiveOwnership: true`：`turn/start` 发出去之后
 ///   模型才刚开始干活，`approve` 之后轮次接着跑，`turn/interrupt` 也要等 `turn/completed` 才算落地。
 ///   所有权在 `turn/completed`（或子进程退出）时由本连接器自己交还，分发器不掺和。
-/// - **服务端请求一条都不能不回**。四类审批转成 `PendingRequest` 挂到任务上等人回答；
-///   其余的（`item/tool/call`、`mcpServer/elicitation/request`、`account/chatgptAuthTokens/refresh`、
+/// - **服务端请求一条都不能不回**。审批（含调 MCP 工具前的询问）与提问转成 `PendingRequest` 挂到任务上等人回答；
+///   其余的（`item/tool/call`、MCP server 要用户填的表、`account/chatgptAuthTokens/refresh`、
 ///   `attestation/generate`，以及将来冒出来的任何新方法）**立刻**回掉，见 `autoAnswer(_:)`。
 ///   漏一条，codex 就在那条请求上一直等，整个线程挂死。
 /// - **审批请求本身不带 diff**：`item/fileChange/requestApproval` 的补丁由 `CodexAppServer`
@@ -57,7 +56,7 @@ public enum CodexApprovalDecision: String, Hashable, Sendable, CaseIterable {
 /// - **手机任务带上 agent 工具**（spec 3.2）：app 给了可用的 `AgentToolsConfiguration` 时，`thread/start` 与
 ///   `thread/resume` 多带 `developerInstructions` 与点路径到叶子的 `config`（MCP server + shell 环境变量），
 ///   拿到线程 id 后把 token 绑到任务上。已在本代子进程加载的线程续聊只发 `turn/start`，不重复注入。
-///   `CodexAppServer` 重启后自动 resume 的线程不带注入——那一轮本来就随旧进程没了，下一次续聊会重新 resume 并注入。
+///   `CodexAppServer` 重启后自动 resume 的线程也带同一份（`resumeParams(threadId:)`）。
 public actor CodexConnector: TaskConnector {
     /// 标题上限，与只读观察保持一致（`CodexThreadReader.titleLimit`）。
     public static let titleLimit = 80
@@ -97,6 +96,17 @@ public actor CodexConnector: TaskConnector {
         var pendingKey: String?
         /// 最近一次 `turn/started` 的轮次 id。`turn/interrupt` 必须带它。
         var currentTurnId: String?
+        /// 发过 `turn/start` 起算，到 `turn/completed`、被 app-server 拒掉或子进程没了为止。不能只看 `currentTurnId`：
+        /// 应答迟迟不来时还没有 id，可那一轮可能已经在跑。
+        var turnActive = false
+        /// 要停这一轮：之后的审批一律拒绝；还没拿到轮次 id 的，`turn/started` 一到就中断。
+        var stopRequested = false
+        /// 这一轮是按 `.all` 起的（从不询问）：中途收紧就没有东西来问。
+        var runsUnasked = false
+        /// 线程眼下是按哪一档加载、起轮的。`.all` 只在变了的时候才再说一遍，见 `followUp`。
+        var permission: ApprovalMode?
+        /// `turn/start` 等到超时也没应答，这一轮跑没跑说不准。
+        var startUnanswered = false
         /// 线程在哪一代子进程里被 `thread/start` / `thread/resume` 过。与当前代不同就得重新 resume。
         var loadedGeneration: Int?
         /// 本连接器是否已向 `TaskStore` 认领这个 id。
@@ -108,9 +118,6 @@ public actor CodexConnector: TaskConnector {
         /// 协议 3.2：线程下一轮的模型与思考强度（`thread/start` / `thread/resume` 的应答，或手机刚换过的）。
         var model: String? = nil
         var effort: String? = nil
-        /// 协议 3.3：共用桌面时，当前这一轮是不是手机起的（本连接器发了 `turn/start` / `turn/steer`，
-        /// 到 `turn/completed` 为止）。只有这样的轮次里的审批才按项目的自动批准放行；不进 `TaskRecord`。
-        var phoneTurn = false
     }
 
     /// 子进程现在什么情况。菜单栏要能看出 `codex app-server` 是活着、正在起、还是死了等着重启——
@@ -177,14 +184,12 @@ public actor CodexConnector: TaskConnector {
     private let statusObserver: @Sendable (Status) -> Void
     private let tools: @Sendable () -> AgentToolsConfiguration?
     private let registry: TaskContextRegistry
-    /// The desktop owns this app-server connection; unknown tool calls belong to the desktop.
-    private let sharedDesktop: Bool
+    /// 逐字输出送到这里给桌面对话页看；nil = 没人看。
+    private let progress: TurnProgressHub?
 
     private var threads: [String: LiveThread] = [:]
     /// 插入顺序，淘汰时从队首找。
     private var order: [String] = []
-    /// 桌面上游也会广播内部子代理；记住最近的过滤结果，避免每条流式事件都去读一次元数据。
-    private var ignoredDesktopThreads: [String] = []
     /// itemId → 正在流式拼接的 agent 消息。不进 `LiveThread`：它不影响 `TaskRecord`，
     /// 塞进去会让每个 delta 都变成一次"记录变了"。
     private var messageBuffers: [String: [String: String]] = [:]
@@ -195,20 +200,20 @@ public actor CodexConnector: TaskConnector {
     private var pendingStreamText: [String: String] = [:]
     private var streamFlushes: [String: Task<Void, Never>] = [:]
     private var eventLoop: Task<Void, Never>?
+    /// 中断发出去之后最多等多久看它停没停。
+    private var stopLimit: TimeInterval = 10
     private var activeCommands = 0
-    private var handoffRequested = false
+    private var switchingAccount = false
 
-    /// Stop accepting new commands once all in-flight commands have completed.
-    public func prepareForDesktopHandoff() -> Bool {
+    /// 换账户之前调：有命令在途或轮次在跑时返回 false，否则从此不再收命令（这份连接器随后会被丢掉）。
+    public func prepareForAccountSwitch() -> Bool {
         guard activeCommands == 0, status.liveTaskCount == 0 else { return false }
-        handoffRequested = true
+        switchingAccount = true
         return true
     }
 
-    public func cancelDesktopHandoff() { handoffRequested = false }
-
     private func enterCommand() throws {
-        guard !handoffRequested else { throw ConnectorError("Codex 桌面正在连接，请稍后重试") }
+        guard !switchingAccount else { throw ConnectorError("正在切换 Codex 账户，请稍后重试") }
         activeCommands += 1
     }
 
@@ -223,16 +228,16 @@ public actor CodexConnector: TaskConnector {
                 statusObserver: @escaping @Sendable (Status) -> Void = { _ in },
                 tools: @escaping @Sendable () -> AgentToolsConfiguration? = { nil },
                 registry: TaskContextRegistry = TaskContextRegistry(),
-                sharedDesktop: Bool = false,
-                streamInterval: TimeInterval = CodexConnector.defaultStreamInterval) {
+                streamInterval: TimeInterval = CodexConnector.defaultStreamInterval,
+                progress: TurnProgressHub? = nil) {
         self.server = server
         self.store = store
         self.now = now
         self.statusObserver = statusObserver
         self.tools = tools
         self.registry = registry
-        self.sharedDesktop = sharedDesktop
         self.streamInterval = streamInterval
+        self.progress = progress
     }
 
     // MARK: - 生命周期
@@ -249,6 +254,9 @@ public actor CodexConnector: TaskConnector {
                 await self?.handle(event)
             }
         }
+        await server.setResumeParams { [weak self] threadId in
+            await self?.resumeParams(threadId: threadId) ?? ["threadId": .string(threadId)]
+        }
         // 先报"正在启动"再真的起：`.started` 是异步送达的，不然菜单栏会有一小段写着"未运行"。
         updateStatus { $0.phase = .starting }
         await server.start()
@@ -258,6 +266,7 @@ public actor CodexConnector: TaskConnector {
     public func stop() async {
         eventLoop?.cancel()
         eventLoop = nil
+        for threadId in threads.keys { progress?.endTurn(Self.protocolId(threadId)) }
         await server.stop()
         for threadId in order {
             // 不动 markControlled：那是"重启后要不要 resume"的账，跟停机无关。
@@ -265,9 +274,9 @@ public actor CodexConnector: TaskConnector {
         }
         threads.removeAll()
         order.removeAll()
-        ignoredDesktopThreads.removeAll()
         messageBuffers.removeAll()
         dropAllStreams()
+        await store.notifyLocalChange()
         // `CodexAppServer.stop()` 不发 `.exited`（那条只给"自己死掉"的路径），状态得自己收。
         // liveTaskCount 由 updateStatus 自己按账本重算，上面刚清空，这里必然是 0。
         updateStatus {
@@ -299,9 +308,17 @@ public actor CodexConnector: TaskConnector {
         try await start(projectPath: projectPath, prompt: prompt, images: images, selection: ModelSelection())
     }
 
-    /// 协议 3.2：`selection` 随第一轮 `turn/start` 发出去，app-server 记在线程上，之后的续聊沿用。
     public func start(projectPath: String, prompt: String, images: [URL],
                       selection: ModelSelection) async throws -> ConnectorOutcome {
+        try await start(projectPath: projectPath, prompt: prompt, images: images, selection: selection, profile: nil)
+    }
+
+    public nonisolated var supportsSessionProfile: Bool { true }
+
+    /// 协议 3.2：`selection` 随第一轮 `turn/start` 发出去，app-server 记在线程上，之后的续聊沿用。
+    /// `profile` 进 `thread/start` 的说明与环境，重新加载线程时重发（`resumeParams(threadId:)`）。
+    public func start(projectPath: String, prompt: String, images: [URL], selection: ModelSelection,
+                      profile: SessionProfile?) async throws -> ConnectorOutcome {
         try enterCommand()
         defer { activeCommands -= 1 }
         let path = projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -312,12 +329,17 @@ public actor CodexConnector: TaskConnector {
         // 在 `thread/start` 之前就查：选错了不该先建出一条空线程。
         try validate(selection, threadId: nil)
 
-        let injection = await AgentToolsInjection.make(tools(), registry: registry)
+        let injection = await AgentToolsInjection.make(tools(), registry: registry, profile: profile)
+        let projectMode = await store.approvalMode(forWorkingDirectory: path)
+        let mode = profile?.approvalMode ?? projectMode
         let response = try await server.request("thread/start",
-                                                params: Self.threadStartParams(cwd: path, injection: injection))
+                                                params: Self.threadStartParams(cwd: path, injection: injection,
+                                                                               profile: profile, mode: mode))
         guard let threadId = response.path("thread", "id")?.stringValue, !threadId.isEmpty else {
             throw ConnectorError("Codex 没有返回线程 id")
         }
+        // 在 `turn/start` 之前：第一次审批来的时候，store 必须已经知道这条会话自己的审批方式。
+        await store.beginSession(Self.protocolId(threadId), profile: profile)
         if let injection { await registry.bind(injection.token, taskId: Self.protocolId(threadId)) }
         // 应答里的 cwd 是 app-server 规范化过的绝对路径，比客户端传来的更可信。
         let cwd = response["cwd"]?.stringValue ?? path
@@ -330,25 +352,23 @@ public actor CodexConnector: TaskConnector {
         let generation = await server.processGeneration
         mutate(threadId) {
             $0.loadedGeneration = generation
+            $0.permission = mode
             $0.status = .running
         }
         await claim(threadId)
         await publish(threadId)
 
-        // 先记下再发：这一轮的第一条审批可能比 `turn/start` 的应答先到。
-        mutate(threadId) { $0.phoneTurn = true }
         do {
-            _ = try await server.request("turn/start",
-                                         params: Self.turnStartParams(threadId: threadId, text: text, images: images,
-                                                                      selection: selection))
+            try await startTurn(threadId, Self.turnStartParams(threadId: threadId, text: text, images: images,
+                                                               selection: selection, mode: mode == .all ? nil : mode),
+                                mode: mode)
             mutate(threadId) {
                 if let model = selection.model { $0.model = model }
                 if let effort = selection.effort { $0.effort = effort }
             }
         } catch {
-            mutate(threadId) { $0.phoneTurn = false }
-            // 轮次没起来就别霸着所有权，让只读观察接手这条线程。
-            await release(threadId)
+            // 轮次没起来就别霸着所有权，让只读观察接手这条线程。没能确认停下的照旧管着，等它的 `turn/completed`。
+            if threads[threadId]?.turnActive != true { await release(threadId) }
             throw error
         }
         await publish(threadId)
@@ -363,8 +383,8 @@ public actor CodexConnector: TaskConnector {
         try await followUp(taskId: taskId, prompt: prompt, images: images, selection: ModelSelection())
     }
 
-    /// 协议 3.2：`selection` 随 `turn/start` 一起发（app-server 记在线程上）。回答挂着的提问、
-    /// 或共用桌面时插进正在跑的那一轮（`turn/steer` 不收模型）时不换，手机上的选择会跟着快照退回去。
+    /// 协议 3.2：`selection` 随 `turn/start` 一起发（app-server 记在线程上）。回答挂着的提问时不换，
+    /// 手机上的选择会跟着快照退回去。
     public func followUp(taskId: String, prompt: String, images: [URL],
                          selection: ModelSelection) async throws -> ConnectorOutcome {
         try enterCommand()
@@ -389,56 +409,162 @@ public actor CodexConnector: TaskConnector {
             }
         }
 
-        if sharedDesktop, await !isLoaded(threadId: threadId) {
-            // A desktop thread can already be loaded in the same upstream even if this Agent
-            // has never seen it. Resuming that thread would unnecessarily alter its settings.
-            let loaded = try await server.request("thread/loaded/list", params: [:])
-            if (loaded["data"]?.arrayValue ?? []).contains(.string(threadId)) {
-                await adopt(threadId: threadId, resumeResponse: nil)
-                let generation = await server.processGeneration
-                mutate(threadId) { $0.loadedGeneration = generation }
-            }
-        }
-
         if await !isLoaded(threadId: threadId) {
             // 只有要重新加载线程时才注入：已加载的线程上次 start / resume 时已经带过了。
-            let injection = await AgentToolsInjection.make(tools(), registry: registry,
-                                                           reusing: Self.protocolId(threadId))
-            let response = try await server.request("thread/resume",
-                                                    params: Self.threadResumeParams(threadId: threadId, injection: injection))
-            if let injection { await registry.bind(injection.token, taskId: Self.protocolId(threadId)) }
+            let response = try await server.request("thread/resume", params: await resumeParams(threadId: threadId))
             await adopt(threadId: threadId, resumeResponse: response)
             let generation = await server.processGeneration
-            mutate(threadId) { $0.loadedGeneration = generation }
+            let loaded = await approvalMode(threadId)
+            mutate(threadId) {
+                $0.loadedGeneration = generation
+                $0.permission = loaded
+            }
         }
         await claim(threadId)
-        // 图与字一起进 `input`（localImage）：`turn/steer` 与 `turn/start` 收同一种 UserInput，
-        // 所以共用桌面端时插进正在跑的那一轮也带得上图。
-        let params = Self.turnStartParams(threadId: threadId, text: text, images: images, selection: selection)
-        // 协议 3.3：从这里到 `turn/completed` 都算手机的轮次（插进桌面那一轮时，剩下的部分也算）。先记下再发，
-        // 这一轮的第一条审批可能比应答先到；没发出去就撤回。
-        let wasPhoneTurn = threads[threadId]?.phoneTurn ?? false
-        mutate(threadId) { $0.phoneTurn = true }
-        do {
-            if sharedDesktop, let activeTurn = threads[threadId]?.currentTurnId {
-                let input = params["input"] ?? .array([])
-                _ = try await server.request("turn/steer", params: [
-                    "threadId": .string(threadId), "expectedTurnId": .string(activeTurn), "input": input,
-                ])
-            } else {
-                _ = try await server.request("turn/start", params: params)
-                mutate(threadId) {
-                    if let model = selection.model { $0.model = model }
-                    if let effort = selection.effort { $0.effort = effort }
-                }
-            }
-        } catch {
-            mutate(threadId) { $0.phoneTurn = wasPhoneTurn }
-            throw error
+        // 要问的每轮都带：上次加载线程之后，审批方式可能改过。`.all` 只在变了时带：管理员禁了它的电脑上，加载线程时
+        // Codex 自己退回允许的那档，每轮再要一次却会整条报错。
+        let mode = await approvalMode(threadId)
+        let changed = mode != .all || threads[threadId]?.permission != .all
+        let params = Self.turnStartParams(threadId: threadId, text: text, images: images, selection: selection,
+                                          mode: changed ? mode : nil)
+        try await startTurn(threadId, params, mode: mode)
+        mutate(threadId) {
+            $0.permission = mode
+            if let model = selection.model { $0.model = model }
+            if let effort = selection.effort { $0.effort = effort }
         }
         mutate(threadId) { $0.status = .running }
         await publish(threadId)
         return ConnectorOutcome(taskId: Self.protocolId(threadId), retainsLiveOwnership: true)
+    }
+
+    /// 这条线程此刻实际的审批方式。
+    private func approvalMode(_ threadId: String) async -> ApprovalMode {
+        await store.approvalMode(taskId: Self.protocolId(threadId), workingDirectory: threads[threadId]?.projectPath)
+    }
+
+    private func startTurn(_ threadId: String, _ params: JSONValue, mode: ApprovalMode) async throws {
+        let wasActive = threads[threadId]?.turnActive ?? false
+        mutate(threadId) {
+            // 接在还没停完的一轮上时，那一轮的不能算没有。
+            $0.runsUnasked = mode == .all || (wasActive && $0.runsUnasked)
+            $0.turnActive = true
+            $0.stopRequested = false
+            $0.startUnanswered = false
+        }
+        do {
+            let response = try await server.request("turn/start", params: params)
+            // `turn/started` 可能还在路上：先记下 id，这个空当里也停得了。已经跑完的不记。
+            if let turnId = response.path("turn", "id")?.stringValue, !turnId.isEmpty {
+                mutate(threadId) { if $0.turnActive, $0.currentTurnId == nil { $0.currentTurnId = turnId } }
+            }
+            // 读到 `mode` 之后、上面记下来之前改过的，`approvalModeChanged` 没赶上。
+            await stopIfTightened(threadId)
+        } catch let error as CodexAppServerError where error.reason == .timedOut {
+            // 没应答不等于没开始。确认停下之后才能说失败：调用方会删 worktree，或另起一轮。
+            mutate(threadId) {
+                $0.stopRequested = true
+                $0.startUnanswered = $0.currentTurnId == nil
+            }
+            if threads[threadId]?.currentTurnId != nil { try? await sendInterrupt(threadId) }
+            if await waitForTurnEnd(threadId, timeout: stopLimit) { throw error }
+            if await confirmIdle(threadId) { throw error }
+            throw ConnectorError("Codex 没有应答，也没能确认这一轮已经停下", mayStillBeRunning: true,
+                                 runningTaskId: Self.protocolId(threadId))
+        } catch {
+            // 被拒掉的是这一条；上一轮要是还在跑，照旧算在跑。
+            if !wasActive {
+                mutate(threadId) { $0.turnActive = false }
+                await store.notifyLocalChange()
+            }
+            throw error
+        }
+    }
+
+    /// Codex 正在跑的一轮改不了审批参数。`.all` 的那一轮从不询问，收紧之后它改什么都没人确认，只能停下这一轮；
+    /// 下一轮起按新的审批方式带参数。
+    public func approvalModeChanged() async {
+        for threadId in order { await stopIfTightened(threadId) }
+    }
+
+    private func stopIfTightened(_ threadId: String) async {
+        guard threads[threadId]?.turnActive == true, threads[threadId]?.runsUnasked == true else { return }
+        guard await approvalMode(threadId) != .all, let thread = threads[threadId], thread.turnActive, thread.runsUnasked,
+              !thread.stopRequested else { return }
+        Self.log.info("审批收紧了，停下 Codex 正在跑的这一轮")
+        // 从这里起它来问的一律拒绝；还没有轮次 id 的，`turn/started` 一到就中断。
+        mutate(threadId) { $0.stopRequested = true }
+        keepInterrupting(threadId)
+    }
+
+    /// 停下 `stopRequested` 的这一轮。不等应答：在事件循环里等会挡住后面的通知，改设置的人也不该等。
+    private func keepInterrupting(_ threadId: String) {
+        Task { [weak self] in
+            for _ in 0..<5 {
+                guard let self, await self.interruptRequestedStop(threadId) else { return }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            Self.log.error("没能停下 Codex 的这一轮")
+        }
+    }
+
+    /// 返回 true = 中断没发成，这一轮还在，要再试。
+    private func interruptRequestedStop(_ threadId: String) async -> Bool {
+        guard let thread = threads[threadId], thread.turnActive, thread.stopRequested, let turnId = thread.currentTurnId else { return false }
+        do {
+            try await sendInterrupt(threadId)
+            return false
+        } catch {
+            return threads[threadId]?.currentTurnId == turnId
+        }
+    }
+
+    private func sendInterrupt(_ threadId: String) async throws {
+        guard let turnId = threads[threadId]?.currentTurnId else { return }
+        _ = try await server.request("turn/interrupt",
+                                     params: ["threadId": .string(threadId), "turnId": .string(turnId)],
+                                     timeout: stopLimit)
+    }
+
+    /// 一直没见到 `turn/started`：问 app-server 这条线程此刻闲不闲。`stopRequested` 留着，之后真冒出来也会立刻中断。
+    private func confirmIdle(_ threadId: String) async -> Bool {
+        guard threads[threadId]?.currentTurnId == nil,
+              let response = try? await server.request("thread/read", params: ["threadId": .string(threadId)],
+                                                       timeout: stopLimit),
+              let status = response.path("thread", "status")?["type"]?.stringValue,
+              status == "idle" || status == "notLoaded",
+              threads[threadId]?.currentTurnId == nil else { return false }
+        mutate(threadId) { $0.turnActive = false }
+        await store.notifyLocalChange()
+        return true
+    }
+
+    private func waitForTurnEnd(_ threadId: String, timeout: TimeInterval) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while threads[threadId]?.turnActive == true {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return true
+    }
+
+    public func waitUntilStopped(taskId: String, timeout: Duration) async -> Bool {
+        guard let threadId = try? Self.nativeId(taskId) else { return true }
+        return await waitForTurnEnd(threadId, timeout: timeout / .seconds(1))
+    }
+
+    /// 测试用：把等轮次停下的时限换短。
+    func setStopLimit(_ limit: TimeInterval) { stopLimit = limit }
+
+    /// 重新加载线程时要重发的全部附加内容：agent 工具与会话设定。续聊与 app-server 重启后的自动 resume 共用——
+    /// 自动 resume 不带的话，线程就算加载着了，之后续聊再带 app-server 也不理。
+    private func resumeParams(threadId: String) async -> JSONValue {
+        let taskId = Self.protocolId(threadId)
+        let profile = await store.sessionProfile(for: taskId)
+        let injection = await AgentToolsInjection.make(tools(), registry: registry, reusing: taskId, profile: profile)
+        if let injection { await registry.bind(injection.token, taskId: taskId) }
+        return Self.threadResumeParams(threadId: threadId, injection: injection, profile: profile,
+                                       mode: await approvalMode(threadId))
     }
 
     /// 回答一条挂起的服务端请求。
@@ -464,10 +590,13 @@ public actor CodexConnector: TaskConnector {
         if let owner = request.threadId, owner != threadId {
             throw ConnectorError("审批请求 \(requestId) 属于另一个 Codex 线程，不是 \(taskId)")
         }
-        let mapped = CodexApprovalDecision(decision)
+        let grant = decision == .allow && ApprovalGrant.isRequested(answers) ? await store.approvalGrant(requestId: requestId) : nil
+        let mapped = grant == .conversation ? .acceptForSession : CodexApprovalDecision(decision)
         let payload: JSONValue
         if request.kind == .userInput, decision == .allow, let answered = Self.userInputAnswers(answers ?? [:], for: request) {
             payload = answered
+        } else if case .commandPrefix = grant, let rule = Self.prefixDecision(request) {
+            payload = ["decision": rule.decision]
         } else if let result = Self.approvalResult(for: request, decision: mapped) {
             payload = result
         } else {
@@ -476,6 +605,12 @@ public actor CodexConnector: TaskConnector {
 
         await claim(threadId)
         try await server.respond(to: requestId, result: payload)
+        // 卡片挂出来之后会话才有了自己的审批方式：只批这一次，不去改项目。
+        if grant == .edits, await store.sessionApproval(taskId: Self.protocolId(threadId)) == nil,
+           let directory = threads[threadId]?.projectPath,
+           let project = await store.autoApproveProject(forWorkingDirectory: directory) {
+            await store.setApprovalMode(.edits, project: project)
+        }
         Self.log.info("回答审批 \(request.method, privacy: .public) \(requestId, privacy: .public) → \(mapped.rawValue, privacy: .public)")
         mutate(threadId) {
             if $0.pendingKey == requestId {
@@ -488,18 +623,32 @@ public actor CodexConnector: TaskConnector {
         return ConnectorOutcome(taskId: Self.protocolId(threadId), retainsLiveOwnership: true)
     }
 
-    /// `turn/interrupt {threadId, turnId}`。轮次 id 来自最近一条 `turn/started`——
-    /// 协议要求必填，不知道就明确失败，而不是发一条注定被 app-server 拒掉的请求。
+    /// `turn/interrupt {threadId, turnId}`。轮次 id 协议要求必填，来自 `turn/start` 的应答或 `turn/started`；
+    /// 还没拿到时先记下要停，一到就发。
     public func interrupt(taskId: String) async throws -> ConnectorOutcome {
         try enterCommand()
         defer { activeCommands -= 1 }
         let threadId = try Self.nativeId(taskId)
-        guard let turnId = threads[threadId]?.currentTurnId, !turnId.isEmpty else {
-            throw ConnectorError("Codex 线程 \(threadId) 上没有本机在驱动的轮次，无法中断")
+        guard threads[threadId]?.turnActive == true || threads[threadId]?.currentTurnId != nil else {
+            switch await store.task(id: Self.protocolId(threadId))?.status {
+            case .completed, .failed, .interrupted, .idle:
+                // 已经停着：晚一步点到的停止、重试的中断都算成功。
+                return ConnectorOutcome(taskId: Self.protocolId(threadId), retainsLiveOwnership: false)
+            case .running, .waitingApproval, .waitingInput, nil:
+                throw ConnectorError("Codex 线程 \(threadId) 上没有本机在驱动的轮次，无法中断")
+            }
         }
+        mutate(threadId) { $0.stopRequested = true }
         await claim(threadId)
-        _ = try await server.request("turn/interrupt",
-                                     params: ["threadId": .string(threadId), "turnId": .string(turnId)])
+        if threads[threadId]?.currentTurnId != nil {
+            do { try await sendInterrupt(threadId) } catch {
+                // 中断和轮次自己结束撞上：已经停了就不算失败。
+                guard threads[threadId]?.turnActive != true else { throw error }
+            }
+        } else if threads[threadId]?.startUnanswered == true {
+            // 再问一次它是不是根本没跑。
+            _ = await confirmIdle(threadId)
+        }
         // 中断只是发出去了：状态要等 turn/completed(interrupted) 才落地，所有权也留到那时再还。
         return ConnectorOutcome(taskId: Self.protocolId(threadId), retainsLiveOwnership: true)
     }
@@ -508,7 +657,7 @@ public actor CodexConnector: TaskConnector {
         let threadId = try Self.nativeId(taskId)
         try enterCommand()
         defer { activeCommands -= 1 }
-        if let thread = threads[threadId], thread.currentTurnId != nil {
+        if let thread = threads[threadId], thread.currentTurnId != nil || thread.turnActive {
             throw ConnectorError("会话还在进行中，等它停下来再删除")
         }
         // 使用上游的删除事务，绝不写 Codex 数据库。老版本不支持时原样回失败。
@@ -518,13 +667,13 @@ public actor CodexConnector: TaskConnector {
     }
 
     /// 协议 3.4：合并并结束后把线程归档（`thread/archive {threadId}`），Codex 自己的列表里也不再显示。
-    /// 尽力而为：桌面正在接管、app-server 不认这个方法都只记日志，会话早已由 `TaskStore.hide` 藏起来。
+    /// 尽力而为：正在换账户、app-server 不认这个方法都只记日志，会话早已由 `TaskStore.hide` 藏起来。
     public func discard(taskId: String) async {
         guard let threadId = try? Self.nativeId(taskId) else { return }
         do {
             try enterCommand()
         } catch {
-            Self.log.info("桌面正在接管，跳过 thread/archive")
+            Self.log.info("正在换账户，跳过 thread/archive")
             return
         }
         defer { activeCommands -= 1 }
@@ -596,54 +745,45 @@ public actor CodexConnector: TaskConnector {
             order.removeAll { $0 == id }
             dropStream(id)
             await store.hide(id: Self.protocolId(id))
+            await store.notifyLocalChange()
             return
         }
         guard let threadId = notification.threadId else { return }
-        guard !ignoredDesktopThreads.contains(threadId) else { return }
-        if threads[threadId] == nil, sharedDesktop {
-            // Desktop turns on the shared upstream are also actionable on the phone.
-            let seed: JSONValue?
-            if case .threadStarted(_, let thread) = notification {
-                seed = ["thread": thread, "cwd": thread["cwd"] ?? .string("")]
-            } else {
-                // A phone can attach halfway through a desktop turn. In that case the
-                // thread/started event predates this Agent, so read its metadata once.
-                seed = nil
-            }
-            guard await adoptDesktop(threadId: threadId, seed: seed) else { return }
-        }
         guard threads[threadId] != nil else { return }
         // 节流攒下的文本先写进去，再处理别的通知：顺序不乱，后面的 item/completed 照样能盖掉它。
         if case .agentMessageDelta = notification {} else { settleStream(threadId) }
 
         switch notification {
         case .turnStarted(_, let turnId):
-            if sharedDesktop, threads[threadId]?.origin == .desktop,
-               let response = try? await server.request("thread/read", params: [
-                   "threadId": .string(threadId), "includeTurns": .bool(false),
-               ]) {
-                // 桌面端可以在同一线程的两轮之间换模型；实时所有权期间观察者不能覆盖任务。
-                applyModel(from: response, to: threadId)
-            }
+            progress?.beginTurn(Self.protocolId(threadId))
             mutate(threadId) {
                 $0.currentTurnId = turnId.isEmpty ? nil : turnId
+                $0.turnActive = true
+                $0.startUnanswered = false
                 $0.hasFinalAnswer = false
                 // 上一轮的失败原因不带进这一轮：这一轮若因 systemError 失败，不能还说额度用完。
                 $0.diagnosis = nil
             }
             await claim(threadId)
+            if threads[threadId]?.stopRequested == true { keepInterrupting(threadId) }
         case .turnCompleted(_, let turnId, _, _, _):
             messageBuffers.removeValue(forKey: threadId)
             dropStream(threadId)
+            progress?.endTurn(Self.protocolId(threadId))
             mutate(threadId) {
-                if turnId.isEmpty || $0.currentTurnId == turnId { $0.currentTurnId = nil }
-                // 往保守的方向收：任何一轮结束都不再算手机的轮次，下一轮要由手机重新起。
-                $0.phoneTurn = false
+                if turnId.isEmpty || $0.currentTurnId == nil || $0.currentTurnId == turnId {
+                    $0.currentTurnId = nil
+                    $0.turnActive = false
+                    $0.stopRequested = false
+                    $0.runsUnasked = false
+                }
                 // 这一轮挂着的审批已经被 CodexAppServer 丢掉了，任务上也不能再留着。
                 $0.pendingKey = nil
                 $0.pendingRequest = nil
             }
         case .agentMessageDelta(_, let itemId, let delta):
+            // 桌面对话页要全文、不节流；下面那份只管任务上最多 500 字的最后一条消息。
+            progress?.append(Self.protocolId(threadId), item: itemId, delta: delta, messageId: itemId)
             accumulate(threadId: threadId, itemId: itemId, delta: delta)
         case .itemStarted(_, _, let item):
             if item.type == "agentMessage" { messageBuffers[threadId]?.removeValue(forKey: item.id) }
@@ -676,29 +816,30 @@ public actor CodexConnector: TaskConnector {
         if case .turnCompleted = notification {
             // 轮次结束 = 本连接器不再实时驱动它，交还给 CodexObserver。
             await release(threadId)
+            // 状态没变时上面什么都不发，等着「停稳」的人也要被叫醒。
+            await store.notifyLocalChange()
         }
     }
 
     private func apply(_ request: CodexServerRequest) async {
         guard let kind = request.kind.pendingRequestKind else {
-            if !sharedDesktop { await autoAnswer(request) }
+            await autoAnswer(request)
             return
         }
-        if sharedDesktop, let threadId = request.threadId, threads[threadId] == nil {
-            guard await adoptDesktop(threadId: threadId) else { return }
-        }
-        // 取元数据期间桌面可能已经回答，或轮次已经结束；不能再补发一条过期审批。
-        if sharedDesktop, await server.pendingServerRequest(key: request.key) == nil { return }
         guard let threadId = request.threadId, threads[threadId] != nil else {
-            if sharedDesktop { return }
             // 没有任务可挂 = 没人能回答它。不能放着不管（codex 会一直等），只能按最保守的方向拒掉。
             Self.log.error("收到不属于任何实时任务的审批请求 \(request.method, privacy: .public)，按拒绝处理")
             await autoAnswer(request)
             return
         }
+        // 人已经要停了：轮次结束之前它想做什么都不放行，自动批准也不行。
+        if threads[threadId]?.stopRequested == true {
+            await autoAnswer(request)
+            return
+        }
         if kind != .input, await autoApprove(request, threadId: threadId) { return }
+        await store.setApprovalGrant(await grant(for: request, threadId: threadId), requestId: request.key)
         let pending = Self.pendingRequest(from: request, kind: kind)
-        if sharedDesktop { await claim(threadId) }
         mutate(threadId) {
             $0.pendingKey = request.key
             $0.pendingRequest = pending
@@ -709,24 +850,70 @@ public actor CodexConnector: TaskConnector {
         await publish(threadId)
     }
 
-    /// 协议 3.3：手机驱动的轮次里、项目开着自动批准时，审批（不含 `requestUserInput`）直接按「只这一次允许」回掉，
+    /// 协议 3.3：手机驱动的轮次里、项目（或这条会话自己）开着自动批准时，审批（不含 `requestUserInput`）直接按「只这一次允许」回掉，
     /// 不挂 pendingRequest。返回 true = 已经回了。
     ///
-    /// 「手机驱动」：不共用桌面时，BotBus 自己的 app-server 里只跑手机起的轮次（含重启后自动 resume 的），都算；
-    /// 共用桌面时只算 `phoneTurn` 标着的那一轮，桌面自己的轮次照旧交给人。
+    /// 「手机驱动」：BotBus 自己的 app-server 里只跑手机与桌面对话页起的轮次（含重启后自动 resume 的），都算。
     private func autoApprove(_ request: CodexServerRequest, threadId: String) async -> Bool {
-        guard !sharedDesktop || threads[threadId]?.phoneTurn == true,
-              await store.autoApproves(taskId: Self.protocolId(threadId),
-                                       workingDirectory: threads[threadId]?.projectPath),
+        guard await isAllowed(request, threadId: threadId), threads[threadId]?.stopRequested != true,
               let result = Self.approvalResult(for: request, decision: .accept) else { return false }
         do {
             try await server.respond(to: request.key, result: result)
-            Self.log.info("项目已开自动批准，放行 \(request.method, privacy: .public) \(request.key, privacy: .public)")
+            Self.log.info("已开自动批准，放行 \(request.method, privacy: .public) \(request.key, privacy: .public)")
         } catch {
             // 回不出去多半是这一轮已经没了（进程退出、轮次结束），挂成卡片也没人能答，只记日志。
             Self.log.error("自动批准 \(request.key, privacy: .public) 失败：\(Self.describe(error), privacy: .public)")
         }
         return true
+    }
+
+    private func isAllowed(_ request: CodexServerRequest, threadId: String) async -> Bool {
+        let directory = threads[threadId]?.projectPath
+        switch await store.approvalMode(taskId: Self.protocolId(threadId), workingDirectory: directory) {
+        case .all: return true
+        case .ask: return false
+        case .edits:
+            // 只自动改文件：改的每个文件都得在项目目录里。
+            guard request.kind == .fileChange, let directory else { return false }
+            return Self.staysInside(directory, request)
+        }
+    }
+
+    static func staysInside(_ directory: String, _ request: CodexServerRequest) -> Bool {
+        !request.fileChanges.isEmpty && request.params["grantRoot"]?.stringValue == nil
+            && request.fileChanges.allSatisfy { ProjectBounds.allowsEdit(of: $0.path, in: directory) }
+    }
+
+    /// `availableDecisions` 里那条「记一条规则、同样开头的命令不再问」：开头的几个词，与要原样回给它的决定。
+    static func prefixDecision(_ request: CodexServerRequest) -> (words: [String], decision: JSONValue)? {
+        for decision in request.params["availableDecisions"]?.arrayValue ?? [] {
+            let words = decision["acceptWithExecpolicyAmendment"]?["execpolicy_amendment"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            if !words.isEmpty { return (words, decision) }
+        }
+        return nil
+    }
+
+    /// 「以后都允许」：项目里的改文件改成自动，其余的在这次对话里放行。会话有自己的审批方式时，改文件也只在
+    /// 这次对话里放行：改项目会把它的放权漏给同项目的所有对话。
+    private func grant(for request: CodexServerRequest, threadId: String) async -> ApprovalGrant? {
+        switch request.kind {
+        case .fileChange:
+            if let directory = threads[threadId]?.projectPath, Self.staysInside(directory, request),
+               await store.sessionApproval(taskId: Self.protocolId(threadId)) == nil,
+               await store.autoApproveProject(forWorkingDirectory: directory) != nil { return .edits }
+            return .conversation
+        case .commandExecution:
+            // 新版本会说明这一条能怎么答；没说就是都行。两种都给时用范围小的那种。
+            guard let decisions = request.params["availableDecisions"]?.arrayValue,
+                  !decisions.contains(where: { $0.stringValue == CodexApprovalDecision.acceptForSession.rawValue }) else {
+                return .conversation
+            }
+            return Self.prefixDecision(request).map { .commandPrefix($0.words) }
+        case .permissions: return .conversation
+        // Codex 能记住，但记的是整个工具、不分参数：批过一次 `share_preview`，之后它带什么命令都不再问。
+        case .mcpToolCall: return nil
+        case .userInput, .other: return nil
+        }
     }
 
     /// 子进程没了：这一轮的服务端请求全没了，线程也不在任何一代进程里加载着。
@@ -742,19 +929,23 @@ public actor CodexConnector: TaskConnector {
                 $0.pendingKey = nil
                 $0.pendingRequest = nil
                 $0.currentTurnId = nil
+                $0.turnActive = false
+                $0.stopRequested = false
+                $0.runsUnasked = false
                 $0.loadedGeneration = nil
-                $0.phoneTurn = false
             }
             await release(threadId, relinquishControl: false)
         }
+        // 状态照旧写着在跑（交还给只读观察去改），可这些轮次已经没了。
+        await store.notifyLocalChange()
     }
 
     // MARK: - 非审批的服务端请求
 
-    /// 不属于四类审批的服务端请求怎么答。**必须答**：不答 codex 就在那条请求上一直等，线程挂死。
+    /// 不挂卡片的服务端请求怎么答。**必须答**：不答 codex 就在那条请求上一直等，线程挂死。
     ///
     /// 分两档：
-    /// - 协议里本来就有"拒绝"这个取值的（MCP elicitation 的 `action: "decline"`），用协议自己的拒绝，
+    /// - 协议里本来就有"拒绝"这个取值的（审批，MCP elicitation 的 `action: "decline"`），用协议自己的拒绝，
     ///   对端能当成"用户不同意"正常收尾，而不是当成传输故障。
     /// - 其余的一律回 JSON-RPC 错误。`item/tool/call` 要我们执行一个客户端工具，
     ///   `account/chatgptAuthTokens/refresh` 要我们交出 ChatGPT 访问令牌，`attestation/generate`
@@ -779,11 +970,15 @@ public actor CodexConnector: TaskConnector {
         if let payload = approvalResult(for: request, decision: .decline) { return payload }
         switch request.method {
         case "mcpServer/elicitation/request":
-            // McpServerElicitationRequestResponse{action, content, _meta}
-            return ["action": .string("decline"), "content": .null, "_meta": .null]
+            return elicitationResult("decline")
         default:
             return nil
         }
+    }
+
+    /// McpServerElicitationRequestResponse{action, content, _meta}
+    private static func elicitationResult(_ action: String) -> JSONValue {
+        ["action": .string(action), "content": .null, "_meta": .null]
     }
 
     // MARK: - 审批响应的编码
@@ -806,6 +1001,9 @@ public actor CodexConnector: TaskConnector {
             // ToolRequestUserInputResponse{answers}：同样没有"同意/拒绝"。approve 命令里没有文本通道，
             // 只能回一份空答案把轮次放行；真正的回答走 followUp（见 answerUserInput）。
             return ["answers": .object([:])]
+        case .mcpToolCall:
+            // 只答这一次：`_meta.persist` 会让 Codex 记住整个工具（见 `grant(for:threadId:)`）。
+            return elicitationResult(decision.grantsPermission ? "accept" : "decline")
         case .other:
             return nil
         }
@@ -883,6 +1081,17 @@ public actor CodexConnector: TaskConnector {
                                   summary: clampLine(summaryPhrase?.chineseText ?? reason ?? "", limit: summaryLimit),
                                   detail: nonEmpty(diffs).map { clampBlock($0, limit: detailLimit) } ?? reason,
                                   summaryPhrase: summaryPhrase)
+        case .permission where request.kind == .mcpToolCall:
+            let meta = request.params["_meta"]
+            let tool = nonEmpty(meta?["tool_name"]?.stringValue).map { tool in
+                clampLine([nonEmpty(request.params["serverName"]?.stringValue), tool].compactMap { $0 }
+                    .joined(separator: " · "), limit: summaryLimit / 2)
+            }
+            let message = nonEmpty(request.params["message"]?.stringValue)
+            let summaryPhrase = tool != nil || message == nil ? RequestPhrase.requestPermission(tool: tool) : nil
+            return makeRequest(request, kind: .permission, summary: summaryPhrase?.chineseText ?? message ?? "",
+                               summaryPhrase: summaryPhrase,
+                               detail: toolArguments(meta?["tool_params"]).map { [.text($0)] } ?? [])
         case .permission:
             let summaryPhrase = reason == nil ? RequestPhrase.requestExtraPermissions : nil
             return makeRequest(request, kind: .permission, summary: summaryPhrase?.chineseText ?? reason ?? "",
@@ -904,6 +1113,25 @@ public actor CodexConnector: TaskConnector {
             pending.questions = pendingQuestions(questions)
             return pending
         }
+    }
+
+    /// 工具的入参，一行一个 `名字: 值`。用户就是看着它点头的，所以每个都得露面：太长的各自截断并以「…」收尾，
+    /// 不让一个长参数把后面的（如 `command`）挤没；值里的换行缩进，免得看成另一个参数。
+    static func toolArguments(_ value: JSONValue?) -> String? {
+        guard case .object(let arguments)? = value, !arguments.isEmpty else { return nil }
+        let budget = max(detailLimit / arguments.count - 1, 1)
+        return arguments.sorted { $0.key < $1.key }.map { name, value in
+            let text = value.stringValue ?? compactJSON(value)
+            let line = "\(name): \(text)".replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\n", with: "\n  ")
+            return line.count <= budget ? line : String(line.prefix(budget - 1)) + "…"
+        }.joined(separator: "\n")
+    }
+
+    private static func compactJSON(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
     /// 摘要截成一行；详情由短语拼出中文，详情里只有 agent 原话（`text`）时不带短语——原文就是它。
@@ -1009,6 +1237,7 @@ public actor CodexConnector: TaskConnector {
     }
 
     private func dropAllStreams() {
+        for threadId in threads.keys { progress?.endTurn(Self.protocolId(threadId)) }
         for flush in streamFlushes.values { flush.cancel() }
         streamFlushes.removeAll()
         pendingStreamText.removeAll()
@@ -1019,6 +1248,7 @@ public actor CodexConnector: TaskConnector {
         guard item.type == "agentMessage" else { return }
         messageBuffers[threadId]?.removeValue(forKey: item.id)
         guard let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        progress?.finish(Self.protocolId(threadId), item: item.id, messageId: item.id, text: text)
         let isFinal = item.raw["phase"]?.stringValue == "final_answer"
         guard isFinal || threads[threadId]?.hasFinalAnswer != true else { return }
         mutate(threadId) {
@@ -1046,12 +1276,16 @@ public actor CodexConnector: TaskConnector {
             updatedAt: current,
             pendingKey: existing?.pendingKey,
             currentTurnId: existing?.currentTurnId,
+            turnActive: existing?.turnActive ?? false,
+            stopRequested: existing?.stopRequested ?? false,
+            runsUnasked: existing?.runsUnasked ?? false,
+            permission: existing?.permission,
+            startUnanswered: existing?.startUnanswered ?? false,
             loadedGeneration: existing?.loadedGeneration,
             owned: existing?.owned ?? false,
             hasFinalAnswer: existing?.hasFinalAnswer ?? false,
             model: existing?.model,
-            effort: existing?.effort,
-            phoneTurn: existing?.phoneTurn ?? false)
+            effort: existing?.effort)
         evictIfNeeded(keeping: threadId)
     }
 
@@ -1086,32 +1320,8 @@ public actor CodexConnector: TaskConnector {
         if let resumeResponse { applyModel(from: resumeResponse, to: threadId) }
     }
 
-    /// 与数据库观察保持一致：子代理属于主任务内部，不建手机任务、不推审批或完成通知。
-    /// 重连接入可能只有轮次/审批，所以没有 thread/started 时先只读元数据；读取失败留给后续事件重试。
-    private func adoptDesktop(threadId: String, seed: JSONValue? = nil) async -> Bool {
-        guard !ignoredDesktopThreads.contains(threadId) else { return false }
-        let response: JSONValue?
-        if let seed {
-            response = seed
-        } else {
-            response = try? await server.request("thread/read", params: [
-                "threadId": .string(threadId), "includeTurns": .bool(false),
-            ])
-        }
-        guard let response else { return false }
-        if response.path("thread", "source")?["subAgent"] != nil {
-            ignoredDesktopThreads.append(threadId)
-            if ignoredDesktopThreads.count > Self.maxTrackedThreads { ignoredDesktopThreads.removeFirst() }
-            return false
-        }
-        await adopt(threadId: threadId, resumeResponse: response)
-        let generation = await server.processGeneration
-        mutate(threadId) { $0.loadedGeneration = generation }
-        return true
-    }
-
     /// `thread/start` / `thread/resume` 的应答在顶层带 `model` / `reasoningEffort`；
-    /// `thread/read` 和 `thread/started` 则放在 `thread` 里。共享桌面接入时两种形状都要读。
+    /// 有的版本放在 `thread` 里，两种形状都读。
     private func applyModel(from response: JSONValue, to threadId: String) {
         let model = (response["model"] ?? response.path("thread", "model"))?.stringValue
             .flatMap { ModelOption.isValidId($0) ? $0 : nil }
@@ -1135,6 +1345,29 @@ public actor CodexConnector: TaskConnector {
             if store.connectors.setModels(models, for: .codex) { _ = await store.broadcastSnapshot() }
         } catch {
             Self.log.error("model/list 失败：\(Self.describe(error), privacy: .public)")
+        }
+    }
+
+    // MARK: - 技能
+
+    /// 输入框里能选的技能（`skills/list`）。发 `$名字` 就是点名用它；app-server 自己有缓存，每次都问。
+    public func commands(workingDirectory: String) async -> [AgentCommand] {
+        do {
+            let response = try await server.request("skills/list", params: ["cwds": .array([.string(workingDirectory)])])
+            return Self.skills(from: response)
+        } catch {
+            Self.log.error("skills/list 失败：\(Self.describe(error), privacy: .public)")
+            return []
+        }
+    }
+
+    static func skills(from response: JSONValue) -> [AgentCommand] {
+        var seen: Set<String> = []
+        return (response["data"]?.arrayValue ?? []).flatMap { $0["skills"]?.arrayValue ?? [] }.compactMap { skill in
+            guard skill["enabled"]?.boolValue != false, let name = skill["name"]?.stringValue, !name.isEmpty,
+                  seen.insert(name).inserted else { return nil }
+            let short = skill.path("interface", "shortDescription")?.stringValue ?? skill["shortDescription"]?.stringValue
+            return AgentCommand(name: name, summary: short ?? skill["description"]?.stringValue ?? "", insertion: "$\(name)")
         }
     }
 
@@ -1222,22 +1455,36 @@ public actor CodexConnector: TaskConnector {
 
     // MARK: - 编码与小工具
 
-    /// `thread/start` 的参数。注入时多两个键：`developerInstructions` 与 `config`（见 `AgentToolsInjection.codexConfig()`）。
-    static func threadStartParams(cwd: String, injection: AgentToolsInjection?) -> JSONValue {
-        .object(withInjection(["cwd": .string(cwd)], injection))
+    /// `thread/start` 的参数。有工具或会话设定时多两个键：`developerInstructions` 与 `config`
+    /// （见 `AgentToolsInjection.codexParameters(_:profile:)`）。
+    static func threadStartParams(cwd: String, injection: AgentToolsInjection?, profile: SessionProfile? = nil,
+                                  mode: ApprovalMode = .ask) -> JSONValue {
+        .object(AgentToolsInjection.codexParameters(injection, profile: profile)
+            .merging(permissionParams(mode)) { $1 }
+            .merging(["cwd": .string(cwd)]) { $1 })
+    }
+
+    /// 审批方式一律明说，不看用户的 `config.toml`。`.all` 是 Codex 的最高权限：从不询问、不进沙箱，做不做由它自己判断。
+    /// 其余要来问：`untrusted` = 除了已知安全的只读命令都问，改文件放不放由 `isAllowed` 判；`user` = 别交给自动审查代答。
+    /// `turn/start` 的沙箱是另一种写法（`turn: true`），档位和 `thread/start` 的一样。
+    private static func permissionParams(_ mode: ApprovalMode, turn: Bool = false) -> [String: JSONValue] {
+        guard mode != .all else {
+            return turn ? ["approvalPolicy": "never", "sandboxPolicy": ["type": "dangerFullAccess"]]
+                : ["approvalPolicy": "never", "sandbox": "danger-full-access"]
+        }
+        let asking: [String: JSONValue] = ["approvalPolicy": "untrusted", "approvalsReviewer": "user"]
+        let sandbox: [String: JSONValue] = turn
+            ? ["sandboxPolicy": ["type": "workspaceWrite", "writableRoots": .array([]), "networkAccess": false]]
+            : ["sandbox": "workspace-write"]
+        return asking.merging(sandbox) { $1 }
     }
 
     /// `thread/resume` 的参数，注入规则同 `threadStartParams`。
-    static func threadResumeParams(threadId: String, injection: AgentToolsInjection?) -> JSONValue {
-        .object(withInjection(["threadId": .string(threadId)], injection))
-    }
-
-    private static func withInjection(_ base: [String: JSONValue], _ injection: AgentToolsInjection?) -> [String: JSONValue] {
-        guard let injection else { return base }
-        var params = base
-        params["developerInstructions"] = .string(injection.instructions)
-        params["config"] = injection.codexConfig()
-        return params
+    static func threadResumeParams(threadId: String, injection: AgentToolsInjection?,
+                                   profile: SessionProfile? = nil, mode: ApprovalMode = .ask) -> JSONValue {
+        .object(AgentToolsInjection.codexParameters(injection, profile: profile)
+            .merging(permissionParams(mode)) { $1 }
+            .merging(["threadId": .string(threadId)]) { $1 })
     }
 
     /// `turn/start` 的参数。`UserInput` 的 text 变体带一个 `text_elements`（UI 用的富文本片段），
@@ -1246,9 +1493,9 @@ public actor CodexConnector: TaskConnector {
     /// 图用 `localImage {path}`（app-server 自己读文件），排在文字后面；只发图时没有 text 块——
     /// 空字符串的 text 块会在对话里留下一条空消息。
     ///
-    /// `selection`（协议 3.2）进 `model` / `effort`：app-server 把它们记在线程上，之后的轮次沿用。
+    /// `selection`（协议 3.2）进 `model` / `effort`：app-server 把它们记在线程上，之后的轮次沿用。`mode` 同样沿用；nil = 不提。
     static func turnStartParams(threadId: String, text: String, images: [URL] = [],
-                                selection: ModelSelection = ModelSelection()) -> JSONValue {
+                                selection: ModelSelection = ModelSelection(), mode: ApprovalMode? = nil) -> JSONValue {
         var input: [JSONValue] = []
         if !text.isEmpty {
             input.append(["type": .string("text"), "text": .string(text), "text_elements": .array([])])
@@ -1260,6 +1507,7 @@ public actor CodexConnector: TaskConnector {
         ]
         if let model = selection.model { params["model"] = .string(model) }
         if let effort = selection.effort { params["effort"] = .string(effort) }
+        if let mode { params.merge(Self.permissionParams(mode, turn: true)) { $1 } }
         return .object(params)
     }
 
@@ -1284,9 +1532,6 @@ public actor CodexConnector: TaskConnector {
         default: return nil
         }
     }
-
-    /// 和桌面版共用时 app-server 是桌面版起的，BotBus 的文件夹授权说明不了它（`TaskConnector.runsUnderBotBus`）。
-    public nonisolated var runsUnderBotBus: Bool { !sharedDesktop }
 
     static func protocolId(_ threadId: String) -> String { "\(ConnectorKind.codex.rawValue):\(threadId)" }
 

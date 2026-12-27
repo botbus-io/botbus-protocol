@@ -75,7 +75,8 @@ public struct OpenClawMessageReader: MessageReader {
     /// `chat.history` 的 `limit` 数的是存储记录，工具调用与工具结果各占一条，而窗口只数对话：
     /// 按每条对话平均夹几次工具调用往多了要，凑不够就少几条，不为此多拉一次。
     static func recordLimit(forConversation limit: Int) -> Int {
-        (min(max(limit, 1), TaskMessages.maxMessages) + 1) * 8
+        // 封个顶，别为了往上翻一次把 Gateway 拖住。
+        min((max(limit, 1) + 1) * 8, 1000)
     }
 
     /// 整页映射，按 Gateway 给的顺序（旧 → 新）。id 在同一页里去重：一条存储记录可能投影成多行、共用 `__openclaw.id`。

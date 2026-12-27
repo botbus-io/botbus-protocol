@@ -63,7 +63,11 @@ final class ProtocolFreezeTests: XCTestCase {
     func testCommandKindIsFrozen() {
         assertFrozen(Command.Kind.self, ["startTask", "followUp", "approve", "interrupt", "setConnectorEnabled",
                                          "fetchMessages", "fetchFile", "fetchChanges", "remoteControl", "mergeWorktree", "deleteTask", "removeProject",
-                                         "restartConnector"])
+                                         "restartConnector", "teamAction"])
+    }
+
+    func testTeamActionIsFrozen() {
+        assertFrozen(Command.TeamAction.Action.self, ["handOff", "sendBack", "start", "stop", "createCard", "setPaused"])
     }
 
     func testEventKindIsFrozen() {
@@ -83,6 +87,6 @@ final class ProtocolFreezeTests: XCTestCase {
     }
 
     func testProtocolVersionMatchesTheFrozenContract() {
-        XCTAssertEqual(ProtocolVersion.current, "3.11")
+        XCTAssertEqual(ProtocolVersion.current, "3.13")
     }
 }

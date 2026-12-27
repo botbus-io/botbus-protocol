@@ -22,6 +22,13 @@ export const MAX_MODEL_EFFORTS = 8;
 /** 协议 2.13：ACP agent 的 id，与 Swift 的 `ConnectorRef.isValidAcpId` 一致。不含冒号，任务 id 才切得开。 */
 export const AcpConnectorId = z.string().regex(/^[a-z0-9-]{1,32}$/);
 
+/** 协议 3.12：`autoEdit` 只和 `autoApprove: false` 一起出现（不认它的电脑就停在逐条确认）。 */
+function autoEditRule(value: { autoApprove?: boolean; autoEdit?: true }, ctx: z.RefinementCtx) {
+  if (value.autoEdit && value.autoApprove !== false) {
+    ctx.addIssue({ code: "custom", path: ["autoEdit"], message: "autoEdit needs autoApprove false" });
+  }
+}
+
 /** `connectorId` 只跟 acp 一起出现，而且 acp 必须带它。 */
 function acpConnectorIdRule(isAcp: boolean, connectorId: string | undefined, ctx: z.RefinementCtx) {
   if (isAcp !== (connectorId !== undefined)) {
@@ -73,6 +80,18 @@ export const RequestPhrase = z.object({
   count: z.number().int().nonnegative().optional(),
 });
 
+/** 协议 3.12：`AlwaysAllow.items` 的上限；放不下时电脑整个省略 alwaysAllow，不截断。 */
+export const MAX_ALWAYS_ALLOW_ITEMS = 20;
+
+/**
+ * 协议 3.12：挂着的审批能「以后都允许」到什么范围。kind：rules / edits / conversation / commandPrefix；
+ * 开集，手机不认得就不画「以后都允许」。items 是规则原文，或命令开头的几个词。
+ */
+export const AlwaysAllow = z.object({
+  kind: z.string(),
+  items: z.array(z.string()).min(1).max(MAX_ALWAYS_ALLOW_ITEMS).optional(),
+});
+
 export const PendingRequest = z.object({
   id: z.string(),
   kind: z.enum(["command", "fileChange", "permission", "input"]),
@@ -85,6 +104,8 @@ export const PendingRequest = z.object({
   summaryPhrase: RequestPhrase.optional(),
   /** 协议 3.11：detail 逐行由哪些话拼的（`\n` 连接）；详情里没有电脑写的中文时省略。 */
   detailPhrases: z.array(RequestPhrase).min(1).max(MAX_DETAIL_PHRASES).optional(),
+  /** 协议 3.12：可以「以后都允许」，以及允许到什么范围；不能时省略。 */
+  alwaysAllow: AlwaysAllow.optional(),
 });
 
 // ---- Artifact（协议 2.3，2.9 加 video） ----
@@ -196,10 +217,14 @@ export const Task = z.object({
   /** 协议 3.2：下一轮会用的模型与思考强度，电脑知道时才有。 */
   model: ModelId.optional(),
   effort: ModelEffort.optional(),
-  /** 协议 3.3：所在项目开了自动批准；只写 true。 */
+  /** 协议 3.3：这条会话实际生效的是自动批准（会话自己的审批方式优先于项目的）；只写 true。 */
   autoApprove: z.boolean().optional(),
   /** 协议 3.7：电脑对这次失败的诊断，只在 status = failed 时出现。 */
   diagnosis: FailureDiagnosis.optional(),
+  /** 协议 3.12：这条会话实际生效的是「自动修改文件」，规则同上；只写 true，和 autoApprove 互斥。 */
+  autoEdit: z.boolean().optional(),
+  /** 协议 3.12：BotBus 对话（从 BotBus 开的，或在 BotBus 里续聊过）；只写 true。 */
+  conversation: z.boolean().optional(),
 })
   // 跨字段校验，不是字段本身的规则：`connectorId` 只跟 `source = acp` 一起出现。
   // `.extend()` / `.pick()` 出来的 schema 不带它，会把这条悄悄绕过去。
@@ -338,6 +363,8 @@ export const ConnectorInfo = z.object({
   /** 协议 3.3：能不能给项目开自动批准；只写 true。 */
   canAutoApprove: z.boolean().optional(),
   canDeleteTasks: z.boolean().optional(),
+  /** 协议 3.12：能不能给项目开「自动修改文件」；只写 true。 */
+  canAutoEdit: z.boolean().optional(),
 })
   // 跨字段校验，不是字段本身的规则：`connectorId` 只跟 `kind = acp` 一起出现。
   // `.extend()` / `.pick()` 出来的 schema 不带它，会把这条悄悄绕过去。
@@ -376,6 +403,109 @@ export const AgentInfo = z.object({
   canRestartConnectors: z.literal(true).optional(),
   /** 协议 3.9：新建项目能指定父目录（startTask.newProjectParent）。只写 true。 */
   canChooseProjectParent: z.literal(true).optional(),
+  /** 协议 3.13：收手机的看板命令（teamAction）。只写 true，省略 = 看板只能看。 */
+  canTeamActions: z.literal(true).optional(),
+});
+
+// ---- 团队看板（协议 3.13） ----
+/** 种类是开集（任何字符串都透传，与 Swift / Kotlin 一致），`detail` 是原话。 */
+const TeamReason = z.object({ kind: z.string(), detail: z.string().optional() });
+
+export const TeamCard = z.object({
+  id: z.string(),
+  /** 卡片此刻样子的标记，手机原样带回 teamAction.revision，电脑据此拒绝已经变了的卡片。 */
+  revision: z.string().min(1).max(64),
+  title: z.string(),
+  goal: z.string(),
+  flow: z.string(),
+  /** 每一步的成员 id；还没开始时是空数组。 */
+  steps: z.array(z.string()),
+  stepIndex: z.number().int().nonnegative(),
+  /** todo / queued / running / waiting / done / dropped；开集。 */
+  state: z.string(),
+  wait: TeamReason.optional(),
+  /** 手机此刻能做什么：handOff / sendBack / start / stop；开集。 */
+  actions: z.array(z.string()),
+  /** outcome：done / rework / needsUser；开集。 */
+  result: z.object({ outcome: z.string(), summary: z.string() }).optional(),
+  batons: z.array(
+    z.object({
+      step: z.number().int().nonnegative(),
+      member: z.string(),
+      attempt: z.number().int().positive(),
+      taskId: z.string().optional(),
+      startedAt: z.string(),
+      endedAt: z.string().optional(),
+    }),
+  ),
+  updatedAt: z.string(),
+});
+
+/** 一个项目的团队看板给手机看的摘要。条数与字数由电脑守住（见 PROTOCOL「团队看板」），接收方不拒收。 */
+export const TeamBoard = z.object({
+  name: z.string(),
+  enabled: z.boolean(),
+  /** 有它 = 整队暂停着。kind：manual / usageLimit / notSignedIn / signInExpired / teamChanged；开集。 */
+  pause: TeamReason.optional(),
+  members: z.array(
+    z.object({ id: z.string(), name: z.string(), external: z.boolean().optional(), lead: z.boolean().optional() }),
+  ),
+  flows: z.array(z.object({ id: z.string(), name: z.string(), steps: z.array(z.string()) })),
+  cards: z.array(TeamCard),
+  omittedCards: z.number().int().nonnegative().optional(),
+  brief: z.object({ text: z.string(), createdAt: z.string() }).optional(),
+});
+
+/** 手机在看板上能做的事。放权、换人、重做对外的一步不在里面，只能在电脑上做。 */
+export const TeamActionKind = z.enum(["handOff", "sendBack", "start", "stop", "createCard", "setPaused"]);
+export const MAX_TEAM_CARD_TITLE = 80;
+export const MAX_TEAM_CARD_GOAL = 2000;
+export const MAX_TEAM_REASON = 1000;
+
+const notBlank = (text: string) => text.trim() !== "";
+
+/** 每个动作恰好带它要的字段，多了少了都不收。 */
+export const TeamAction = z
+  .object({
+    action: TeamActionKind,
+    projectPath: z.string().min(1),
+    cardId: z.string().min(1).optional(),
+    revision: z.string().min(1).optional(),
+    reason: z.string().max(MAX_TEAM_REASON).refine(notBlank).optional(),
+    card: z
+      .object({
+        title: z.string().max(MAX_TEAM_CARD_TITLE).refine(notBlank),
+        goal: z.string().max(MAX_TEAM_CARD_GOAL),
+        flow: z.string().min(1),
+      })
+      .optional(),
+    paused: z.boolean().optional(),
+  })
+  .superRefine((a, ctx) => {
+    const onCard = a.action !== "createCard" && a.action !== "setPaused";
+    const needed = {
+      cardId: onCard,
+      revision: onCard,
+      reason: a.action === "sendBack",
+      card: a.action === "createCard",
+      paused: a.action === "setPaused",
+    };
+    for (const [key, need] of Object.entries(needed) as [keyof typeof needed, boolean][]) {
+      if ((a[key] !== undefined) !== need) {
+        ctx.addIssue({ code: "custom", path: [key], message: `${key} does not match team action ${a.action}` });
+      }
+    }
+  });
+
+/** 推送里说的是哪个团队自动暂停了。 */
+export const TeamPauseNotice = z.object({ projectPath: z.string(), name: z.string(), pause: TeamReason });
+
+/** 推送里说的是哪张卡片。 */
+export const TeamCardNotice = z.object({
+  projectPath: z.string(),
+  cardId: z.string(),
+  title: z.string(),
+  wait: TeamReason,
 });
 
 // ---- Snapshot ----
@@ -388,6 +518,10 @@ export const Project = z.object({
   pinned: z.boolean(),
   /** 协议 3.3：这个项目开了自动批准；只写 true。 */
   autoApprove: z.boolean().optional(),
+  /** 协议 3.12：这个项目开了「自动修改文件」；只写 true，和 autoApprove 互斥。 */
+  autoEdit: z.boolean().optional(),
+  /** 协议 3.13：这个项目的团队看板；省略 = 没有团队，或这台电脑不报。 */
+  board: TeamBoard.optional(),
 });
 
 export const CommandResult = z.object({
@@ -456,11 +590,12 @@ export const WorkingChanges = z.object({
 // ---- Command ----
 /**
  * 协议 2.9 起加入 fetchFile，2.11 起加入 fetchChanges，2.12 起加入 remoteControl，3.4 起加入 mergeWorktree，
- * 3.8 起加入 deleteTask / removeProject，3.9 起加入 restartConnector。
+ * 3.8 起加入 deleteTask / removeProject，3.9 起加入 restartConnector，3.13 起加入 teamAction。
  */
 export const CommandKind = z.enum([
   "startTask", "followUp", "approve", "interrupt", "setConnectorEnabled", "fetchMessages", "fetchFile",
   "fetchChanges", "remoteControl", "mergeWorktree", "deleteTask", "removeProject", "restartConnector",
+  "teamAction",
 ]);
 
 export const Command = z
@@ -489,6 +624,8 @@ export const Command = z
         effort: ModelEffort.optional(),
         /** 协议 3.3：把所在项目的自动批准设为开 / 关，之后沿用；省略 = 不动。 */
         autoApprove: z.boolean().optional(),
+        /** 协议 3.12：把所在项目改成「自动修改文件」；只写 true，必须和 autoApprove: false 一起。 */
+        autoEdit: z.literal(true).optional(),
         /** 协议 3.4：在项目仓库新开的 git worktree 里跑。只和非空 projectPath 一起出现，不配 newProject，openclaw 不收。 */
         worktree: z.literal(true).optional(),
         /** 协议 3.9：新项目文件夹建在哪个目录下（电脑上的绝对路径），只和 newProject 一起出现。 */
@@ -496,6 +633,7 @@ export const Command = z
       })
       .superRefine((s, ctx) => {
         acpConnectorIdRule(s.source === "acp", s.connectorId, ctx);
+        autoEditRule(s, ctx);
         if (s.newProjectParent !== undefined && s.newProject === undefined) {
           ctx.addIssue({ code: "custom", path: ["newProjectParent"], message: "newProjectParent needs newProject" });
         }
@@ -508,6 +646,7 @@ export const Command = z
     /**
      * model / effort（3.2 起）：从这一轮起换模型与思考强度，之后的续聊沿用；省略 = 不换。
      * autoApprove（3.3 起）：把所在项目的自动批准设为开 / 关，之后沿用；省略 = 不动。
+     * 会话有自己的审批方式时改不了，和它现在那一档不同由电脑整条拒绝。
      */
     followUp: z.object({
       taskId: z.string(),
@@ -516,14 +655,23 @@ export const Command = z
       model: ModelId.optional(),
       effort: ModelEffort.optional(),
       autoApprove: z.boolean().optional(),
-    }).optional(),
-    /** answers（2.14 起）：回答 PendingRequest.questions，键是问题 id，值是选中的 label 或自己打的字。 */
+      /** 协议 3.12：规则同 startTask.autoEdit。 */
+      autoEdit: z.literal(true).optional(),
+    }).superRefine(autoEditRule).optional(),
+    /**
+     * answers（2.14 起）：回答 PendingRequest.questions，键是问题 id，值是选中的 label 或自己打的字。
+     * always（3.12 起）：按 PendingRequest.alwaysAllow 的范围以后都允许；只和 allow 一起，不带 answers。
+     */
     approve: z
       .object({
         taskId: z.string(),
         requestId: z.string(),
         decision: z.enum(["allow", "deny"]),
         answers: z.record(z.string(), z.array(z.string()).max(MAX_QUESTION_OPTIONS)).optional(),
+        always: z.literal(true).optional(),
+      })
+      .refine((a) => a.always === undefined || (a.decision === "allow" && a.answers === undefined), {
+        path: ["always"], message: "always needs decision allow and no answers",
       })
       .optional(),
     interrupt: z.object({ taskId: z.string() }).optional(),
@@ -554,6 +702,8 @@ export const Command = z
       .object({ connector: ConnectorKind, connectorId: AcpConnectorId.optional() })
       .superRefine((s, ctx) => acpConnectorIdRule(s.connector === "acp", s.connectorId, ctx))
       .optional(),
+    /** 协议 3.13：在手机上操作一个项目的团队看板。 */
+    teamAction: TeamAction.optional(),
   })
   .superRefine((c, ctx) => {
     if (c[c.kind] === undefined) {
@@ -573,7 +723,7 @@ export const Notify = z
     agentName: z.string().optional(),
     /**
      * 协议 3.10：通知种类，手机据此按自己的语言拼标题与固定说明（`title` / `body` 是给旧手机的中文原文）。
-     * approval / input / secureInput / done / failed / systemPermission；开集：任何字符串都透传（与 Swift / Kotlin 一致），
+     * approval / input / secureInput / done / failed / systemPermission / teamCard、teamPause（3.13）；开集：任何字符串都透传（与 Swift / Kotlin 一致），
      * 手机不认得、或与 category 对不上时照旧显示 title / body。
      */
     kind: z.string().optional(),
@@ -583,6 +733,10 @@ export const Notify = z
     hasScreenshot: z.boolean().optional(),
     /** 协议 3.11：只随 approval / input，且 body 就是请求摘要时：摘要那一句（同 PendingRequest.summaryPhrase）。 */
     bodyPhrase: RequestPhrase.optional(),
+    /** 协议 3.13：只随 teamCard：是哪张卡片、为什么等你。 */
+    teamCard: TeamCardNotice.optional(),
+    /** 协议 3.13：只随 teamPause：哪个团队、为什么停。 */
+    teamPause: TeamPauseNotice.optional(),
   })
   .superRefine((n, ctx) => {
     if (n.category === "TASK_APPROVAL" && n.requestId === undefined) {

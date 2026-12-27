@@ -61,6 +61,22 @@ final class CodexThreadReaderTests: XCTestCase {
         return CodexPaths(codexHome: stateDir)
     }
 
+    /// 电脑上的对话隔多久都能打开：按 id 读不看 7 天窗口，归档的也读。
+    func testReadsOneThreadByIDOutsideTheWindow() async throws {
+        let paths = try makeFixture()
+        let messages = CodexMessageReader(paths: { paths })
+        let ancient = try await messages.summary(taskId: "codex:t-ancient")
+        XCTAssertEqual(ancient?.id, "codex:t-ancient")
+        XCTAssertEqual(ancient?.title, "anc")
+        XCTAssertEqual(ancient?.workingDirectory, "/Users/me/Projects/shop")
+        let archived = try await messages.summary(taskId: "codex:t-archived")
+        XCTAssertEqual(archived?.title, "arch")
+        do {
+            _ = try await messages.summary(taskId: "codex:nope")
+            XCTFail("库里没有的要说清楚")
+        } catch {}
+    }
+
     func testPicksHighestVersionedDatabases() throws {
         let paths = try makeFixture()
         XCTAssertEqual(paths.stateDatabase?.lastPathComponent, "state_7.sqlite")

@@ -163,6 +163,8 @@ public actor CodexAppServer {
     private var threadOrder: [String] = []
     /// 进程死的那一刻，"由本机控制且还在跑"的线程。下一代握手完就逐个 `thread/resume`。
     private var pendingResumes: [String] = []
+    /// 重启后自动 `thread/resume` 的参数，由 `CodexConnector` 给（带着工具与会话设定）。nil = 只带线程 id。
+    private var resumeParams: (@Sendable (_ threadId: String) async -> JSONValue)?
 
     private var eventContinuation: AsyncStream<CodexAppServerEvent>.Continuation?
     private var eventSubscription = 0
@@ -178,6 +180,10 @@ public actor CodexAppServer {
         self.sleeper = sleeper
         self.now = now
         self.nextRestartDelay = configuration.restartDelay
+    }
+
+    public func setResumeParams(_ make: @escaping @Sendable (_ threadId: String) async -> JSONValue) {
+        resumeParams = make
     }
 
     // MARK: - 事件流
@@ -338,8 +344,10 @@ public actor CodexAppServer {
         for threadId in ids {
             guard self.live === live else { return }
             markControlled(threadId: threadId)
+            let params = await resumeParams?(threadId) ?? ["threadId": .string(threadId)]
+            guard self.live === live else { return }
             do {
-                _ = try await perform(method: "thread/resume", params: ["threadId": .string(threadId)],
+                _ = try await perform(method: "thread/resume", params: params,
                                       timeout: configuration.requestTimeout, live: live)
             } catch {
                 // resume 失败不致命：那条线程回落成只读观察即可，别把重启流程一起拖垮。

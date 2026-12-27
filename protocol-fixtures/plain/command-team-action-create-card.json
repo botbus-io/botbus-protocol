@@ -1,0 +1,15 @@
+{
+  "id": "3a4b5c6d-7e8f-4a0b-8c1d-2e3f4a5b6c03",
+  "createdAt": "2026-12-27T01:10:00Z",
+  "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+  "kind": "teamAction",
+  "teamAction": {
+    "action": "createCard",
+    "projectPath": "/Users/demo/Projects/growth",
+    "card": {
+      "title": "厨房场景短视频",
+      "goal": "手上沾了面粉也能翻菜谱。",
+      "flow": "short-video"
+    }
+  }
+}

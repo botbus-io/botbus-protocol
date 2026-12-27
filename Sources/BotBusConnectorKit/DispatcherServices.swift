@@ -42,6 +42,8 @@ public protocol FileFetching: Sendable {
 /// 手机看任务目录里没提交的改动（协议 2.11 的 `fetchChanges`）：读 git 并上传，返回产物 id。
 /// `worktree` 非 nil（协议 3.4，BotBus 开的 worktree 会话）时范围从基准分支的 merge-base 算起，清单带 `mergeTarget`。
 public protocol WorkingChangesUploading: Sendable {
+    /// 只读出来，不上传：桌面对话页用。
+    func read(directory: String, worktree: ManagedWorktree?) async throws -> WorkingChanges
     func upload(directory: String, worktree: ManagedWorktree?) async throws -> String?
 }
 
@@ -98,6 +100,8 @@ public enum WorktreeMergeOutcome: Sendable, Equatable {
 
 /// 手机开的 worktree 会话（协议 3.4）：建、查、合并回检出分支。git 写操作在 AgentCore 的 `WorktreeManager`。
 public protocol WorktreeManaging: Sendable {
+    /// `create` 在这个目录建不建得了。只读，桌面据此决定给不给开关，免得开着却悄悄在原目录跑。
+    func canCreate(from projectPath: String) async -> Bool
     /// 在 `projectPath` 所在仓库新开一个 worktree。建不了（不是 git 仓库、没有提交、detached HEAD）返回 nil，
     /// 调用方照旧在 `projectPath` 里跑；真出错（git 失败、磁盘满）抛错。
     func create(from projectPath: String) async throws -> WorktreeCreation?

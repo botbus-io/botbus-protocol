@@ -169,6 +169,24 @@ final class MessageReaderTests: XCTestCase {
         XCTAssertNil(message(#"{"type":"assistant","uuid":"a3","message":{"content":[{"type":"tool_result","content":"一屏日志"}]}}"#))
     }
 
+    /// 斜杠命令在记录里是几段标签（2.1.358 实测形状），对话里要看到当初敲的那一行；本机直接答的结果当成 agent 说的。
+    func testClaudeSlashCommandsReadAsTyped() throws {
+        func message(_ line: String) -> Message? {
+            ClaudeMessageReader.entries(from: Substring(line), ordinal: 0).first?.message
+        }
+        let typed = try XCTUnwrap(message(#"{"type":"user","uuid":"c1","message":{"role":"user","content":"<command-message>code-review</command-message>\n<command-name>/code-review</command-name>\n<command-args>high 看 <b>这段</b></command-args>"}}"#))
+        XCTAssertEqual(typed.role, .user)
+        XCTAssertEqual(typed.text, "/code-review high 看 <b>这段</b>")
+        XCTAssertEqual(message(#"{"type":"user","uuid":"c2","message":{"content":"<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>"}}"#)?.text, "/context")
+        let output = try XCTUnwrap(message(#"{"type":"system","subtype":"local_command","uuid":"c3","timestamp":"2026-09-20T10:00:00Z","isMeta":false,"content":"<local-command-stdout>\u001b[1mContext\u001b[22m 12%</local-command-stdout>"}"#))
+        XCTAssertEqual(output.role, .agent)
+        XCTAssertEqual(output.text, "Context 12%")
+        XCTAssertEqual(message(#"{"type":"user","uuid":"c4","message":{"content":"<local-command-stdout>好了</local-command-stdout>"}}"#)?.role, .agent)
+        XCTAssertNil(message(#"{"type":"system","subtype":"local_command","uuid":"c5","content":"<local-command-stdout></local-command-stdout>"}"#))
+        XCTAssertNil(message(#"{"type":"system","subtype":"stop_hook_summary","uuid":"c6","content":"x"}"#))
+        XCTAssertEqual(message(#"{"type":"user","uuid":"c7","message":{"content":"讲讲 <command-name> 是什么"}}"#)?.text, "讲讲 <command-name> 是什么", "正文里提到标签的不动")
+    }
+
     /// resume 一个没跑完的会话时 Claude Code 自己补的两行（2.1.273 实测形状）不进对话；API 报错照常显示。
     func testClaudeSkipsResumeFillerButKeepsAPIErrors() throws {
         func message(_ line: String) -> Message? {

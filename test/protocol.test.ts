@@ -45,6 +45,8 @@ const SCHEMA: Record<string, ZodType> = {
   "command-follow-up-model.json": P.SealedCommand,
   "command-start-task-model.json": P.SealedCommand,
   "command-follow-up-auto-approve.json": P.SealedCommand,
+  "command-follow-up-auto-edit.json": P.SealedCommand,
+  "command-approve-always.json": P.SealedCommand,
   "command-start-task-auto-approve.json": P.SealedCommand,
   "command-follow-up.json": P.SealedCommand,
   "command-interrupt.json": P.SealedCommand,
@@ -61,6 +63,10 @@ const SCHEMA: Record<string, ZodType> = {
   "command-delete-task.json": P.SealedCommand,
   "command-remove-project.json": P.SealedCommand,
   "command-restart-connector.json": P.SealedCommand,
+  "command-team-action-hand-off.json": P.SealedCommand,
+  "command-team-action-send-back.json": P.SealedCommand,
+  "command-team-action-create-card.json": P.SealedCommand,
+  "command-team-action-set-paused.json": P.SealedCommand,
   "command-start-task-new-project-parent.json": P.SealedCommand,
   "event-command-result-changes.json": P.SealedEvent,
   "event-command-result-system-permission.json": P.SealedEvent,
@@ -74,6 +80,8 @@ const SCHEMA: Record<string, ZodType> = {
   "event-notify-secure-input.json": P.SealedEvent,
   "event-notify-system-permission.json": P.SealedEvent,
   "event-notify-approval-phrase.json": P.SealedEvent,
+  "event-notify-team-card.json": P.SealedEvent,
+  "event-notify-team-pause.json": P.SealedEvent,
   "event-snapshot.json": P.SealedEvent,
   "event-task-messages-with-attachments.json": P.SealedEvent,
   "event-task-messages.json": P.SealedEvent,
@@ -108,6 +116,8 @@ const SCHEMA: Record<string, ZodType> = {
   "snapshot-dsh.json": P.SealedSnapshot,
   "snapshot-linux-host.json": P.SealedSnapshot,
   "snapshot-auto-approve.json": P.SealedSnapshot,
+  "snapshot-auto-edit.json": P.SealedSnapshot,
+  "snapshot-team-board.json": P.SealedSnapshot,
   "snapshot-request-phrases.json": P.SealedSnapshot,
   "snapshot-hermes-pi-openclaw.json": P.SealedSnapshot,
   "snapshot-multi-agent.json": P.SealedSnapshot,
@@ -150,6 +160,8 @@ const PLAIN_SCHEMA: Record<string, ZodType> = {
   "snapshot-dsh.json": P.Snapshot,
   "snapshot-linux-host.json": P.Snapshot,
   "snapshot-auto-approve.json": P.Snapshot,
+  "snapshot-auto-edit.json": P.Snapshot,
+  "snapshot-team-board.json": P.Snapshot,
   "snapshot-request-phrases.json": P.Snapshot,
   "task-waiting-approval.json": P.Task,
   "task-waiting-approval-choices.json": P.Task,
@@ -172,6 +184,8 @@ const PLAIN_SCHEMA: Record<string, ZodType> = {
   "command-follow-up-model.json": P.Command,
   "command-start-task-model.json": P.Command,
   "command-follow-up-auto-approve.json": P.Command,
+  "command-follow-up-auto-edit.json": P.Command,
+  "command-approve-always.json": P.Command,
   "command-start-task-auto-approve.json": P.Command,
   "command-approve.json": P.Command,
   "command-approve-deny.json": P.Command,
@@ -190,6 +204,10 @@ const PLAIN_SCHEMA: Record<string, ZodType> = {
   "command-delete-task.json": P.Command,
   "command-remove-project.json": P.Command,
   "command-restart-connector.json": P.Command,
+  "command-team-action-hand-off.json": P.Command,
+  "command-team-action-send-back.json": P.Command,
+  "command-team-action-create-card.json": P.Command,
+  "command-team-action-set-paused.json": P.Command,
   "command-start-task-new-project-parent.json": P.Command,
   "event-snapshot.json": P.Event,
   "event-task-updated.json": P.Event,
@@ -206,6 +224,8 @@ const PLAIN_SCHEMA: Record<string, ZodType> = {
   "event-notify-secure-input.json": P.Event,
   "event-notify-system-permission.json": P.Event,
   "event-notify-approval-phrase.json": P.Event,
+  "event-notify-team-card.json": P.Event,
+  "event-notify-team-pause.json": P.Event,
   "event-task-messages.json": P.Event,
   "event-task-messages-with-attachments.json": P.Event,
   "frame-agent-event.json": PlainAgentFrame,
@@ -242,6 +262,10 @@ const PLAIN_MUST_REJECT: Record<string, ZodType> = {
   "command-restart-connector-missing-payload.json": P.Command,
   "command-start-task-parent-without-new-project.json": P.Command,
   "agent-info-can-restart-connectors-false.json": P.AgentInfo,
+  "agent-info-can-team-actions-false.json": P.AgentInfo,
+  "command-team-action-missing-payload.json": P.Command,
+  "command-team-action-missing-revision.json": P.Command,
+  "command-team-action-retry.json": P.Command,
   "connector-info-effort-not-listed.json": P.ConnectorInfo,
   "event-system-permission-missing-dialog-text.json": P.Event,
   "pending-question-missing-options.json": P.Task,
@@ -254,15 +278,15 @@ const PLAIN_MUST_REJECT: Record<string, ZodType> = {
 describe("fixture 目录与对照表一一对应", () => {
   it("每个 valid fixture 都在 SCHEMA / PLAIN_SCHEMA 表里，且表里没有已删除的文件", () => {
     expect([...validFixtures.keys()].sort()).toEqual(Object.keys(SCHEMA).sort());
-    expect(validFixtures.size).toBe(88);
+    expect(validFixtures.size).toBe(98);
     expect([...plainFixtures.keys()].sort()).toEqual(Object.keys(PLAIN_SCHEMA).sort());
-    expect(plainFixtures.size).toBe(81);
+    expect(plainFixtures.size).toBe(91);
   });
   it("每个 invalid fixture 都在 MUST_REJECT / PLAIN_MUST_REJECT 表里", () => {
     expect([...invalidFixtures.keys()].sort()).toEqual(Object.keys(MUST_REJECT).sort());
     expect(invalidFixtures.size).toBe(4);
     expect([...plainInvalidFixtures.keys()].sort()).toEqual(Object.keys(PLAIN_MUST_REJECT).sort());
-    expect(plainInvalidFixtures.size).toBe(25);
+    expect(plainInvalidFixtures.size).toBe(29);
   });
 });
 
@@ -520,6 +544,53 @@ describe("protocol schemas reject bad input", () => {
     expect(P.Notify.safeParse(withoutRequestId).success).toBe(false);
     expect(P.Notify.safeParse(eventNotifyDone.notify).success).toBe(true);
   });
+  it("3.12：autoEdit 只和 autoApprove: false 一起，always 只和不带 answers 的 allow 一起", () => {
+    const base = { id: "00000000-0000-4000-8000-000000000001", createdAt: "2026-12-26T00:00:00Z", agentId: "a" };
+    const followUp = (extra: object) =>
+      P.Command.safeParse({ ...base, kind: "followUp", followUp: { taskId: "claude:1", prompt: "hi", ...extra } }).success;
+    expect(followUp({ autoApprove: false, autoEdit: true })).toBe(true);
+    expect(followUp({ autoEdit: true })).toBe(false);
+    expect(followUp({ autoApprove: true, autoEdit: true })).toBe(false);
+    expect(followUp({ autoApprove: false, autoEdit: false })).toBe(false);
+    const approve = (extra: object) =>
+      P.Command.safeParse({ ...base, kind: "approve", approve: { taskId: "claude:1", requestId: "r", ...extra } }).success;
+    expect(approve({ decision: "allow", always: true })).toBe(true);
+    expect(approve({ decision: "deny", always: true })).toBe(false);
+    expect(approve({ decision: "allow", always: true, answers: { "0": ["a"] } })).toBe(false);
+    // kind 是开集：不认得的照样透传。
+    expect(P.AlwaysAllow.parse({ kind: "future" })).toEqual({ kind: "future" });
+  });
+
+  it("3.13：看板命令每个动作恰好带它要的字段", () => {
+    const accepts = (teamAction: object) => P.TeamAction.safeParse({ projectPath: "/p", ...teamAction }).success;
+    const seen = { cardId: "c", revision: "r" };
+    for (const action of ["handOff", "start", "stop"]) {
+      expect(accepts({ action, ...seen })).toBe(true);
+      expect(accepts({ action, cardId: "c" })).toBe(false);
+      expect(accepts({ action, ...seen, reason: "多出来的" })).toBe(false);
+    }
+    expect(accepts({ action: "sendBack", ...seen, reason: "太慢" })).toBe(true);
+    expect(accepts({ action: "sendBack", ...seen })).toBe(false);
+    expect(accepts({ action: "sendBack", ...seen, reason: " \n" })).toBe(false);
+    expect(accepts({ action: "sendBack", ...seen, reason: "字".repeat(P.MAX_TEAM_REASON + 1) })).toBe(false);
+    const card = { title: "标题", goal: "", flow: "f" };
+    expect(accepts({ action: "createCard", card })).toBe(true);
+    expect(accepts({ action: "createCard", card, ...seen })).toBe(false);
+    expect(accepts({ action: "createCard", card: { ...card, title: " " } })).toBe(false);
+    expect(accepts({ action: "createCard", card: { ...card, flow: "" } })).toBe(false);
+    expect(accepts({ action: "setPaused", paused: false })).toBe(true);
+    expect(accepts({ action: "setPaused" })).toBe(false);
+  });
+  it("3.13：看板里的种类与状态都是开集，不认得的原样透传", () => {
+    const card = {
+      id: "c", revision: "r", title: "t", goal: "", flow: "f", steps: [], stepIndex: 0,
+      state: "archived", wait: { kind: "diskFull", detail: "满了" }, actions: ["handOff", "teleport"],
+      result: { outcome: "partial", summary: "" }, batons: [], updatedAt: "2026-12-27T00:00:00Z",
+    };
+    const board = { name: "队", enabled: true, pause: { kind: "holiday" }, members: [], flows: [], cards: [card] };
+    expect(P.TeamBoard.parse(board)).toEqual(board);
+  });
+
   it("3.11 的 RequestPhrase.kind 是开集：不认得的种类原样透传，参数类型照样校验", () => {
     const future = { kind: "diskFull", text: "/Volumes/Data", count: 2 };
     expect(P.RequestPhrase.parse(future)).toEqual(future);

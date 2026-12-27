@@ -39,6 +39,29 @@ func assertEventually(timeout: TimeInterval = 2, file: StaticString = #filePath,
     XCTAssertTrue(satisfied, "condition not met within \(timeout)s", file: file, line: line)
 }
 
+/// 只靠 `TaskStore.localChanges()` 叫醒、不轮询：信号到的时候条件已经成立，才算叫对了。
+final class StopSignal: Sendable {
+    private let seen = Locked(false)
+    private let watch: Task<Void, Never>
+
+    init(_ store: TaskStore, _ condition: @escaping @Sendable () async -> Bool) async {
+        let changes = await store.localChanges()
+        watch = Task { [seen] in
+            for await _ in changes where await condition() { seen.withLock { $0 = true } }
+        }
+    }
+
+    deinit { watch.cancel() }
+
+    /// 之前的都不算。
+    func forget() async {
+        try? await Task.sleep(for: .milliseconds(100))
+        seen.withLock { $0 = false }
+    }
+
+    func arrived(within timeout: TimeInterval = 2) async -> Bool { await eventually(timeout: timeout) { self.seen.current } }
+}
+
 /// 假连接：测试往里塞帧、模拟对端关闭，并记录 Agent 发出的文本。
 final class FakeConnection: WebSocketConnection, @unchecked Sendable {
     let sent = Locked<[String]>([])

@@ -15,12 +15,4 @@ final class UncachedURLSessionTests: XCTestCase {
         XCTAssertEqual(configuration.timeoutIntervalForRequest, URLSessionDshHTTPTransport.timeout)
         XCTAssertFalse(configuration.httpShouldSetCookies)
     }
-
-    func testCodexBridgeSessionHasNoCache() {
-        let configuration = CodexBridgeProcessLauncher.sessionConfiguration()
-        XCTAssertNil(configuration.urlCache)
-        XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
-        XCTAssertEqual(configuration.timeoutIntervalForRequest, 28)
-        XCTAssertNil(URLSession(configuration: configuration).configuration.urlCache)
-    }
 }

@@ -238,11 +238,14 @@ public struct CodexServerRequest: Hashable, Sendable {
         case permissions
         /// `item/tool/requestUserInput`
         case userInput
-        /// 其他服务端请求（`item/tool/call`、`mcpServer/elicitation/request`…）。同样不自动回。
+        /// `mcpServer/elicitation/request` 里 Codex 自己问「能不能调这个 MCP 工具」的那种。
+        case mcpToolCall
+        /// 其他服务端请求（`item/tool/call`、MCP server 要用户填表的 elicitation…）。同样不自动回。
         case other(String)
 
-        init(method: String) {
+        init(method: String, params: JSONValue) {
             switch method {
+            case "mcpServer/elicitation/request" where Self.asksForToolCall(params): self = .mcpToolCall
             case "item/commandExecution/requestApproval": self = .commandExecution
             case "item/fileChange/requestApproval": self = .fileChange
             case "item/permissions/requestApproval": self = .permissions
@@ -251,10 +254,18 @@ public struct CodexServerRequest: Hashable, Sendable {
             }
         }
 
-        /// 四类"要用户拿主意"的请求。其余的（刷新令牌、MCP elicitation）不属于审批。
+        /// 调工具前的询问和 MCP server 要用户填的表走同一个方法，靠 Codex 写在 `_meta` 里的种类分。
+        /// 表单里有字段的一律不算：点一下「允许」填不了它。
+        private static func asksForToolCall(_ params: JSONValue) -> Bool {
+            params["mode"]?.stringValue == "form"
+                && params["_meta"]?["codex_approval_kind"]?.stringValue == "mcp_tool_call"
+                && params["requestedSchema"]?["properties"] == .object([:])
+        }
+
+        /// "要用户拿主意"的请求。其余的（刷新令牌、MCP server 的表单）不属于审批。
         public var isApproval: Bool {
             switch self {
-            case .commandExecution, .fileChange, .permissions: return true
+            case .commandExecution, .fileChange, .permissions, .mcpToolCall: return true
             case .userInput, .other: return false
             }
         }
@@ -264,7 +275,7 @@ public struct CodexServerRequest: Hashable, Sendable {
             switch self {
             case .commandExecution: return .command
             case .fileChange: return .fileChange
-            case .permissions: return .permission
+            case .permissions, .mcpToolCall: return .permission
             case .userInput: return .input
             case .other: return nil
             }
@@ -289,7 +300,7 @@ public struct CodexServerRequest: Hashable, Sendable {
                 fileChanges: [CodexFileChange] = []) {
         self.id = id
         self.method = method
-        self.kind = Kind(method: method)
+        self.kind = Kind(method: method, params: params)
         self.threadId = params["threadId"]?.stringValue
         self.turnId = params["turnId"]?.stringValue
         self.itemId = params["itemId"]?.stringValue

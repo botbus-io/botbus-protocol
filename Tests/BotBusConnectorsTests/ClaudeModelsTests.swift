@@ -195,6 +195,34 @@ final class ClaudeModelsTests: XCTestCase {
         XCTAssertNil(ClaudeModels.initializeModels(inLine: Data("not json".utf8)))
     }
 
+    func testCommandsComeFromTheSameAnswerWithoutWindowOnlyOnes() throws {
+        let line = #"{"type":"control_response","response":{"subtype":"success","request_id":"botbus-models","response":{"commands":[{"name":"compact","description":"Free up context","argumentHint":"<instructions>","builtin":true},{"name":"clear","description":"x","builtin":true},{"name":"model","description":"项目自己写的","argumentHint":""},{"name":"__remote-workflow","builtin":true},{"name":"compact","description":"重名"}]}}}"#
+        XCTAssertEqual(ClaudeCommands.commands(inLine: Data(line.utf8)), [
+            AgentCommand(name: "compact", summary: "Free up context", argumentHint: "<instructions>", insertion: "/compact"),
+            AgentCommand(name: "model", summary: "项目自己写的", insertion: "/model"),
+        ])
+        XCTAssertNil(ClaudeCommands.commands(inLine: Data(#"{"type":"system"}"#.utf8)))
+    }
+
+    func testCommandsAreAskedOncePerDirectoryAndSurviveAFailedAsk() async {
+        let asked = Locked<[String]>([])
+        let clock = Locked(Date(timeIntervalSince1970: 1_000_000))
+        let connector = ClaudeConnector(store: TaskStore(identity: AgentIdentity(agentId: "")), binary: { "/bin/echo" },
+                                        now: { clock.current }, commandLister: { _, _, directory in
+            asked.withLock { $0.append(directory) }
+            return asked.current.count > 2 ? nil : [AgentCommand(name: directory, summary: "", insertion: "/x")]
+        })
+        for directory in ["a", "a", "b"] {
+            let names = await connector.commands(workingDirectory: directory).map(\.name)
+            XCTAssertEqual(names, [directory])
+        }
+        XCTAssertEqual(asked.current, ["a", "b"])
+        clock.withLock { $0 += ClaudeConnector.commandListTTL + 1 }
+        let kept = await connector.commands(workingDirectory: "a").map(\.name)
+        XCTAssertEqual(asked.current, ["a", "b", "a"], "过期了要重问")
+        XCTAssertEqual(kept, ["a"], "这次没问到，上次的照用")
+    }
+
     func testTranscriptModelsMapToListedOptions() {
         let listed = Self.listedModels
         XCTAssertEqual(ClaudeModels.optionId(forTranscriptModel: "claude-opus-5-5", in: listed), "opus", "别名指着它")
@@ -302,7 +330,7 @@ final class ClaudeModelsTests: XCTestCase {
         let store = TaskStore(identity: AgentIdentity(agentId: "agent-1", name: "本机", appVersion: "1.0"))
         let listed = Self.listedModels
         let connector = ClaudeConnector(store: store, paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
-                                        binary: { binary }, modelLister: { _ in listed })
+                                        binary: { binary }, modelLister: { _, _ in listed })
         XCTAssertEqual(store.connectors.models(for: .claude)?.map(\.id), ["fable", "opus", "sonnet", "haiku"], "还没问：写死的别名")
 
         let transcript = FileManager.default.temporaryDirectory.appendingPathComponent("claude-models-\(UUID().uuidString).jsonl")
@@ -329,6 +357,26 @@ final class ClaudeModelsTests: XCTestCase {
         XCTAssertTrue(fixedEffort.contains("不能调思考强度"), fixedEffort)
     }
 
+    /// 换了账户：用新账户的环境重问，上一个账户的列表不留着。
+    func testAccountChangeAsksAgainWithItsEnvironment() async throws {
+        let binary = try helpOnlyClaude()
+        let store = TaskStore(identity: AgentIdentity(agentId: "agent-1", name: "本机", appVersion: "1.0"))
+        let account = Locked<[String: String]>([:])
+        let asked = Locked<[[String: String]]>([])
+        let connector = ClaudeConnector(store: store, paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
+                                        binary: { binary }, accountEnvironment: { account.current },
+                                        modelLister: { _, environment in
+                                            asked.withLock { $0.append(environment) }
+                                            return environment.isEmpty ? Self.listedModels : nil
+                                        })
+        await connector.refreshModels()
+        XCTAssertEqual(store.connectors.models(for: .claude)?.count, Self.listedModels.count)
+        account.withLock { $0 = ["CLAUDE_CONFIG_DIR": "/b"] }
+        await connector.accountChanged()
+        XCTAssertEqual(asked.current, [[:], ["CLAUDE_CONFIG_DIR": "/b"]])
+        XCTAssertEqual(store.connectors.models(for: .claude)?.map(\.id), ["fable", "opus", "sonnet", "haiku"])
+    }
+
     /// 选的模型不在手头的列表里：刚问过就直接拒，过了一会儿再来就现问一次；列表过期了在后台重问。
     func testUnknownModelTriggersAFreshListing() async throws {
         let binary = try helpOnlyClaude()
@@ -338,7 +386,7 @@ final class ClaudeModelsTests: XCTestCase {
         let asked = Locked(0)
         let connector = ClaudeConnector(store: store, paths: ClaudePaths(claudeHome: URL(fileURLWithPath: "/nonexistent")),
                                         binary: { binary }, now: { clock.current },
-                                        modelLister: { _ in
+                                        modelLister: { _, _ in
                                             asked.withLock { $0 += 1 }
                                             return answers.current
                                         })

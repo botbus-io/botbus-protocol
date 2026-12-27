@@ -74,13 +74,14 @@ final class HermesMessageReaderTests: XCTestCase {
             SELECT i, 'big', 'assistant', CASE WHEN i <= 45 THEN '第 ' || i || ' 条' ELSE '   ' END, 1789700000 + i, 1 FROM n;
             """)
         let (messages, hasMore) = try await reader().messages(taskId: "hermes:big", limit: 500)
-        XCTAssertEqual(messages.count, TaskMessages.maxMessages, "limit 最多 40")
-        XCTAssertTrue(hasMore)
-        XCTAssertEqual(messages.first?.id, "6")
+        XCTAssertEqual(messages.count, 45, "电脑上往上翻要得比 40 多；发给手机的上限由分发器截")
+        XCTAssertFalse(hasMore)
+        XCTAssertEqual(messages.first?.id, "1")
         XCTAssertEqual(messages.last?.id, "45")
 
-        let (few, more) = try await reader().messages(taskId: "hermes:big", limit: 45)
+        let (few, more) = try await reader().messages(taskId: "hermes:big", limit: 40)
         XCTAssertEqual(few.count, 40)
+        XCTAssertEqual(few.first?.id, "6")
         XCTAssertTrue(more)
     }
 

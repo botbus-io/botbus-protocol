@@ -290,7 +290,7 @@ public actor DshConnector: TaskConnector {
     public func start(projectPath: String, prompt: String, images: [URL]) async throws -> ConnectorOutcome {
         guard images.isEmpty else { throw ConnectorError("这个 Agent 暂不支持发图") }
         guard await syncAcpSpec() else {
-            throw ConnectorError("本机没找到 DeepSeek Harness 的可执行文件（dsh），没法从手机新建任务", diagnosis: .agentNotInstalled)
+            throw ConnectorError("本机没找到 DeepSeek Harness 的可执行文件（dsh），没法新建任务", diagnosis: .agentNotInstalled)
         }
         // 桌面工作区以 realpath 存目录，adopt 严格比较 session header 的 cwd；两端必须使用同一写法。
         let cwd = TranscriptFileRefs.realPath(projectPath) ?? projectPath
@@ -1048,7 +1048,7 @@ public actor DshConnector: TaskConnector {
             health = acpHealth
         } else if installation() == nil {
             health = (.degraded, web != nil
-                ? "没找到 dsh 可执行文件：电脑上的会话能看能续聊，但不能从手机新建任务"
+                ? "没找到 dsh 可执行文件：电脑上的会话能看能续聊，但不能新建任务"
                 : "没找到 dsh 可执行文件，只能看电脑上的会话")
         } else {
             health = (.ok, nil)

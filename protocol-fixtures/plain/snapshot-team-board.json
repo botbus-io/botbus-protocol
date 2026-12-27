@@ -1,0 +1,305 @@
+{
+  "agents": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "name": "Demo 的 MacBook Pro",
+      "platform": "macos",
+      "online": true,
+      "lastSeenAt": "2026-12-27T01:05:00Z",
+      "appVersion": "1.3.0",
+      "connectors": [
+        {
+          "kind": "claude",
+          "displayName": "Claude Code",
+          "available": true,
+          "enabled": true,
+          "status": "ok",
+          "taskCount": 0
+        }
+      ],
+      "canTeamActions": true
+    }
+  ],
+  "tasks": [],
+  "projects": [
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/growth",
+      "name": "growth",
+      "lastUsedAt": "2026-12-27T01:03:00Z",
+      "pinned": false,
+      "board": {
+        "name": "增长团队",
+        "enabled": true,
+        "members": [
+          {
+            "id": "planner",
+            "name": "策划"
+          },
+          {
+            "id": "video-maker",
+            "name": "做视频"
+          },
+          {
+            "id": "publisher",
+            "name": "发视频",
+            "external": true
+          },
+          {
+            "id": "lead",
+            "name": "负责人",
+            "lead": true
+          }
+        ],
+        "flows": [
+          {
+            "id": "short-video",
+            "name": "短视频",
+            "steps": [
+              "planner",
+              "video-maker",
+              "publisher"
+            ]
+          },
+          {
+            "id": "daily-numbers",
+            "name": "每日数据",
+            "steps": [
+              "planner"
+            ]
+          }
+        ],
+        "cards": [
+          {
+            "id": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c1",
+            "revision": "b7e1f09c2a44d310",
+            "title": "沙发场景短视频",
+            "goal": "做一条 15 秒的竖版短视频，突出坐在沙发上隔空操作。",
+            "flow": "short-video",
+            "steps": [
+              "planner",
+              "video-maker",
+              "publisher"
+            ],
+            "stepIndex": 1,
+            "state": "waiting",
+            "wait": {
+              "kind": "handoff"
+            },
+            "actions": [
+              "handOff",
+              "sendBack"
+            ],
+            "result": {
+              "outcome": "done",
+              "summary": "成片 15 秒，已加字幕，在 .botbus/work 里。"
+            },
+            "batons": [
+              {
+                "step": 0,
+                "member": "planner",
+                "attempt": 1,
+                "taskId": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+                "startedAt": "2026-12-27T00:10:00Z",
+                "endedAt": "2026-12-27T00:18:00Z"
+              },
+              {
+                "step": 1,
+                "member": "video-maker",
+                "attempt": 1,
+                "taskId": "codex:01a0b000-0000-7000-8000-000000000313",
+                "startedAt": "2026-12-27T00:20:00Z",
+                "endedAt": "2026-12-27T00:41:00Z"
+              },
+              {
+                "step": 1,
+                "member": "video-maker",
+                "attempt": 2,
+                "taskId": "codex:01a0b000-0000-7000-8000-000000000313",
+                "startedAt": "2026-12-27T00:45:00Z",
+                "endedAt": "2026-12-27T01:02:00Z"
+              }
+            ],
+            "updatedAt": "2026-12-27T01:02:00Z"
+          },
+          {
+            "id": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c2",
+            "revision": "04c9a1d7e6b25f88",
+            "title": "手表短视频",
+            "goal": "",
+            "flow": "short-video",
+            "steps": [
+              "planner",
+              "video-maker",
+              "publisher"
+            ],
+            "stepIndex": 2,
+            "state": "waiting",
+            "wait": {
+              "kind": "externalUnclear",
+              "detail": "发布到一半连接断了，没有看到成功页面。"
+            },
+            "actions": [],
+            "batons": [
+              {
+                "step": 2,
+                "member": "publisher",
+                "attempt": 1,
+                "taskId": "claude:7d9a3e4c-5f6b-4c7d-8e8f-9a0b1c2d3e4f",
+                "startedAt": "2026-12-27T00:30:00Z",
+                "endedAt": "2026-12-27T00:36:00Z"
+              }
+            ],
+            "updatedAt": "2026-12-27T00:36:00Z"
+          },
+          {
+            "id": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c3",
+            "revision": "91f3c0aa5d7e2b16",
+            "title": "隔空指向短视频",
+            "goal": "讲清楚隔空指向怎么用。",
+            "flow": "short-video",
+            "steps": [
+              "planner",
+              "video-maker",
+              "publisher"
+            ],
+            "stepIndex": 0,
+            "state": "running",
+            "actions": [
+              "stop"
+            ],
+            "batons": [
+              {
+                "step": 0,
+                "member": "planner",
+                "attempt": 1,
+                "startedAt": "2026-12-27T01:03:00Z"
+              }
+            ],
+            "updatedAt": "2026-12-27T01:03:00Z"
+          },
+          {
+            "id": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c4",
+            "revision": "c25d8e417b90fa63",
+            "title": "手柄短视频",
+            "goal": "参考沙发那条的节奏。",
+            "flow": "short-video",
+            "steps": [],
+            "stepIndex": 0,
+            "state": "todo",
+            "actions": [
+              "start"
+            ],
+            "batons": [],
+            "updatedAt": "2026-12-26T09:00:00Z"
+          },
+          {
+            "id": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c5",
+            "revision": "7a60b3f1c8d4e925",
+            "title": "12 月 26 日数据",
+            "goal": "记下各渠道昨天的数字。",
+            "flow": "daily-numbers",
+            "steps": [
+              "planner"
+            ],
+            "stepIndex": 0,
+            "state": "done",
+            "actions": [],
+            "result": {
+              "outcome": "done",
+              "summary": "已记进表格，下载量比前一天多 12%。"
+            },
+            "batons": [
+              {
+                "step": 0,
+                "member": "planner",
+                "attempt": 1,
+                "taskId": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+                "startedAt": "2026-12-26T01:30:00Z",
+                "endedAt": "2026-12-26T01:34:00Z"
+              }
+            ],
+            "updatedAt": "2026-12-26T01:34:00Z"
+          }
+        ],
+        "omittedCards": 3,
+        "brief": {
+          "text": "昨天发了 1 条，今天先看沙发那条的数据再决定要不要继续做同类。",
+          "createdAt": "2026-12-27T00:00:00Z"
+        }
+      }
+    },
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/website",
+      "name": "website",
+      "lastUsedAt": "2026-12-27T01:03:00Z",
+      "pinned": false,
+      "board": {
+        "name": "官网团队",
+        "enabled": true,
+        "pause": {
+          "kind": "usageLimit",
+          "detail": "You've hit your usage limit."
+        },
+        "members": [
+          {
+            "id": "writer",
+            "name": "写手"
+          }
+        ],
+        "flows": [
+          {
+            "id": "post",
+            "name": "博客",
+            "steps": [
+              "writer"
+            ]
+          }
+        ],
+        "cards": []
+      }
+    },
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/demo-app",
+      "name": "demo-app",
+      "lastUsedAt": "2026-12-27T01:03:00Z",
+      "pinned": false
+    },
+    {
+      "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+      "path": "/Users/demo/Projects/newsletter",
+      "name": "newsletter",
+      "lastUsedAt": "2026-12-26T08:00:00Z",
+      "pinned": false,
+      "board": {
+        "name": "周刊团队",
+        "enabled": true,
+        "pause": {
+          "kind": "teamChanged"
+        },
+        "members": [
+          {
+            "id": "editor",
+            "name": "编辑"
+          }
+        ],
+        "flows": [
+          {
+            "id": "issue",
+            "name": "一期周刊",
+            "steps": [
+              "editor"
+            ]
+          }
+        ],
+        "cards": []
+      }
+    }
+  ],
+  "recentResults": [],
+  "recentMessages": [],
+  "seq": 13,
+  "generatedAt": "2026-12-27T01:05:00Z"
+}

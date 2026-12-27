@@ -1,0 +1,12 @@
+{
+  "id": "8d3e4f50-6172-4c83-8d94-b5c6d7e8f901",
+  "createdAt": "2026-12-26T08:31:00Z",
+  "agentId": "hV3nQ7pLxK2mR8sTfW4bZQ",
+  "kind": "followUp",
+  "followUp": {
+    "taskId": "claude:6c8f2d3b-4e5a-4b6c-9d7e-8f9a0b1c2d3e",
+    "prompt": "改文件不用问我，跑命令再问",
+    "autoApprove": false,
+    "autoEdit": true
+  }
+}

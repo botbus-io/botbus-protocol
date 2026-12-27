@@ -29,8 +29,9 @@ final class ConnectorRegistryTests: XCTestCase {
         XCTAssertEqual(infos.map(\.taskCount), [0, 0])
     }
 
-    /// 协议 3.3：只有 Codex 与 Claude 报 `canAutoApprove`（只写 true），本机没装时也不报。
-    func testOnlyCodexAndClaudeReportAutoApprove() {
+    /// 协议 3.3：BotBus 自己起、审批经它回答的才报 `canAutoApprove`（只写 true），本机没装时不报；3.12 的
+    /// `canAutoEdit` 只有 Codex 与 Claude 有。
+    func testWhoReportsAutoApprove() {
         let registry = ConnectorRegistry(descriptors: [
             descriptor(.codex, available: true),
             descriptor(.claude, available: false),
@@ -38,8 +39,9 @@ final class ConnectorRegistryTests: XCTestCase {
             descriptor(.dsh, available: true),
         ])
         let infos = registry.connectors()
-        XCTAssertEqual(infos.map(\.canAutoApprove), [true, nil, nil, nil])
-        XCTAssertEqual(ConnectorKind.allCases.filter(\.supportsAutoApprove), [.codex, .claude])
+        XCTAssertEqual(infos.map(\.canAutoApprove), [true, nil, nil, true])
+        XCTAssertEqual(infos.map(\.canAutoEdit), [true, nil, nil, nil])
+        XCTAssertEqual(Set(ConnectorKind.allCases.filter(\.supportsAutoApprove)), [.codex, .claude, .acp, .dsh])
     }
 
     func testTaskCountsComeFromTheCaller() {
@@ -199,6 +201,14 @@ final class ConnectorRegistryTests: XCTestCase {
         XCTAssertTrue(degraded.available, "装了 claude 就算检测到")
         XCTAssertEqual(degraded.status, .degraded)
         XCTAssertEqual(degraded.lastError?.contains("还没安装 hooks"), true)
+
+        let optional = ConnectorRegistry(descriptors: [ConnectorDescriptor.claude(
+            paths: { ClaudePaths(claudeHome: home) }, binary: { "/usr/local/bin/claude" }, hooksInstalled: { false },
+            hooksOptional: true)])
+        XCTAssertEqual(optional.connectors().first?.status, .ok, "宿主自己有对话页时没装 hooks 不算问题")
+        let viewOnly = ConnectorRegistry(descriptors: [ConnectorDescriptor.claude(
+            paths: { ClaudePaths(claudeHome: home) }, binary: { nil }, hooksInstalled: { true }, hooksOptional: true)])
+        XCTAssertEqual(viewOnly.connectors().first?.status, .degraded, "没有可执行文件照样发不了新任务")
 
         let ready = ConnectorRegistry(descriptors: [ConnectorDescriptor.claude(
             paths: { ClaudePaths(claudeHome: home) }, binary: { "/usr/local/bin/claude" }, hooksInstalled: { true })])

@@ -111,10 +111,13 @@ public struct ConnectorInfo: Codable, Hashable, Sendable, Identifiable {
     public var canAutoApprove: Bool?
     /// 协议 3.8：明确支持永久删除原生会话。省略 = 不支持。
     public var canDeleteTasks: Bool?
+    /// 协议 3.12：能不能给项目开「自动修改文件」。只写 true，不能时整个键省略；有它时一定也有 `canAutoApprove`。
+    public var canAutoEdit: Bool?
 
     public init(kind: ConnectorKind, connectorId: String? = nil, displayName: String, available: Bool, enabled: Bool,
                 status: Status, taskCount: Int, lastError: String? = nil, canStartTask: Bool? = nil,
-                models: [ModelOption]? = nil, canAutoApprove: Bool? = nil, canDeleteTasks: Bool? = nil) {
+                models: [ModelOption]? = nil, canAutoApprove: Bool? = nil, canDeleteTasks: Bool? = nil,
+                canAutoEdit: Bool? = nil) {
         self.kind = kind
         self.connectorId = connectorId
         self.displayName = displayName
@@ -127,11 +130,12 @@ public struct ConnectorInfo: Codable, Hashable, Sendable, Identifiable {
         self.models = models
         self.canAutoApprove = canAutoApprove
         self.canDeleteTasks = canDeleteTasks
+        self.canAutoEdit = canAutoEdit
     }
 
     private enum CodingKeys: String, CodingKey {
         case kind, connectorId, displayName, available, enabled, status, taskCount, lastError, canStartTask, models
-        case canAutoApprove, canDeleteTasks
+        case canAutoApprove, canDeleteTasks, canAutoEdit
     }
 
     public init(from decoder: Decoder) throws {
@@ -148,6 +152,7 @@ public struct ConnectorInfo: Codable, Hashable, Sendable, Identifiable {
         models = try container.decodeIfPresent([ModelOption].self, forKey: .models)
         canAutoApprove = try container.decodeIfPresent(Bool.self, forKey: .canAutoApprove)
         canDeleteTasks = try container.decodeIfPresent(Bool.self, forKey: .canDeleteTasks)
+        canAutoEdit = try container.decodeIfPresent(Bool.self, forKey: .canAutoEdit)
 
         if let models {
             guard !models.isEmpty, models.count <= ModelOption.maxModels,
@@ -299,11 +304,14 @@ public struct AgentInfo: Codable, Hashable, Sendable, Identifiable {
     public var canRestartConnectors: Bool?
     /// 协议 3.9：新建项目时能指定放在哪个目录下（`startTask.newProjectParent`）。只写 true，省略 = 只能放在 `projectsRoot` 下。
     public var canChooseProjectParent: Bool?
+    /// 协议 3.13：收手机的看板命令（`teamAction`）。只写 true，省略 = 看板只能看。
+    public var canTeamActions: Bool?
 
     public init(agentId: String, name: String, platform: AgentPlatform = .macos, online: Bool,
                 lastSeenAt: String, appVersion: String, connectors: [ConnectorInfo], projectsRoot: String? = nil,
                 worktrees: Bool? = nil, capabilities: HostCapabilities? = nil, workspace: Bool? = nil, canRemoveProjects: Bool? = nil,
-                canRestartConnectors: Bool? = nil, canChooseProjectParent: Bool? = nil) {
+                canRestartConnectors: Bool? = nil, canChooseProjectParent: Bool? = nil,
+                canTeamActions: Bool? = nil) {
         self.agentId = agentId
         self.name = name
         self.platform = platform
@@ -318,11 +326,12 @@ public struct AgentInfo: Codable, Hashable, Sendable, Identifiable {
         self.canRemoveProjects = canRemoveProjects
         self.canRestartConnectors = canRestartConnectors
         self.canChooseProjectParent = canChooseProjectParent
+        self.canTeamActions = canTeamActions
     }
 
     private enum CodingKeys: String, CodingKey {
         case agentId, name, platform, online, lastSeenAt, appVersion, connectors, projectsRoot, worktrees, capabilities
-        case workspace, canRemoveProjects, canRestartConnectors, canChooseProjectParent
+        case workspace, canRemoveProjects, canRestartConnectors, canChooseProjectParent, canTeamActions
     }
 
     /// 校验集中在这里：Connector 最多 16 个且按 (kind, connectorId) 去重。数量下限没有——空数组合法。
@@ -342,6 +351,7 @@ public struct AgentInfo: Codable, Hashable, Sendable, Identifiable {
         canRemoveProjects = try container.decodeIfPresent(Bool.self, forKey: .canRemoveProjects)
         canRestartConnectors = try container.decodeIfPresent(Bool.self, forKey: .canRestartConnectors)
         canChooseProjectParent = try container.decodeIfPresent(Bool.self, forKey: .canChooseProjectParent)
+        canTeamActions = try container.decodeIfPresent(Bool.self, forKey: .canTeamActions)
 
         guard connectors.count <= Self.maxConnectors else {
             throw DecodingError.dataCorruptedError(
@@ -368,6 +378,10 @@ public struct AgentInfo: Codable, Hashable, Sendable, Identifiable {
         if canChooseProjectParent == false {
             throw DecodingError.dataCorruptedError(forKey: .canChooseProjectParent, in: container,
                                                    debugDescription: "canChooseProjectParent is only written as true")
+        }
+        if canTeamActions == false {
+            throw DecodingError.dataCorruptedError(forKey: .canTeamActions, in: container,
+                                                   debugDescription: "canTeamActions is only written as true")
         }
     }
 }

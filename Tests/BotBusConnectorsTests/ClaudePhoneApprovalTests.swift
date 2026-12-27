@@ -76,15 +76,15 @@ final class ClaudePhoneApprovalTests: XCTestCase {
     }
 
     private func makeRig(tool: String = "Bash", input: [String: Any] = ["command": "sw_vers"],
-                         approvalTimeout: TimeInterval? = nil, background: Bool = false) throws -> Rig {
+                         approvalTimeout: TimeInterval? = nil, background: Bool = false,
+                         suggestions: ((URL) -> [[String: Any]])? = nil) throws -> Rig {
         let directory = try tempDirectory()
         let project = directory.appendingPathComponent("app", isDirectory: true)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
-        let request: [String: Any] = [
-            "type": "control_request", "request_id": "ctl-1",
-            "request": ["subtype": "can_use_tool", "tool_name": tool, "input": input, "tool_use_id": "toolu-1",
-                        "decision_reason": "This command requires approval"] as [String: Any],
-        ]
+        var body: [String: Any] = ["subtype": "can_use_tool", "tool_name": tool, "input": input, "tool_use_id": "toolu-1",
+                                   "decision_reason": "This command requires approval"]
+        if let suggestions { body["permission_suggestions"] = suggestions(project) }
+        let request: [String: Any] = ["type": "control_request", "request_id": "ctl-1", "request": body]
         try JSONSerialization.data(withJSONObject: request).write(to: directory.appendingPathComponent("request.json"))
         let claude = try fakeClaude(in: directory, background: background)
         let store = TaskStore(identity: AgentIdentity(agentId: "agent-1"),
@@ -345,11 +345,104 @@ final class ClaudePhoneApprovalTests: XCTestCase {
         await rig.connector.stop()
     }
 
+    // MARK: - 以后都允许、自动修改文件（电脑上选的）
+
+    private static let acceptEdits: [String: Any] = ["type": "setMode", "mode": "acceptEdits", "destination": "session"]
+
+    private func grant(_ rig: Rig) async -> ApprovalGrant? { await rig.store.approvalGrant(requestId: "toolu-1") }
+
+    func testAlwaysAllowSendsClaudesOwnRuleBack() async throws {
+        let rule: [String: Any] = ["type": "addRules", "behavior": "allow", "destination": "session",
+                                   "rules": [["toolName": "Bash", "ruleContent": "sw_vers"]]]
+        let rig = try makeRig(suggestions: { _ in [rule] })
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "看看系统版本", images: [])
+        _ = await waitForPending(rig)
+        let offered = await grant(rig)
+        XCTAssertEqual(offered, .rules(["Bash(sw_vers)"]))
+
+        _ = try await rig.connector.approve(taskId: "claude:sess-auto", requestId: "toolu-1", decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        let response = try await answer(rig)
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        let updates = try XCTUnwrap(response["updatedPermissions"] as? [[String: Any]])
+        XCTAssertEqual(updates.map { $0["type"] as? String }, ["addRules"])
+        XCTAssertEqual(updates.first?["destination"] as? String, "localSettings", "只记在这个进程里，下一条消息就忘了")
+        let mode = await rig.store.approvalMode(project: rig.project.path)
+        XCTAssertEqual(mode, .ask, "放行一条命令，不等于放行整个项目")
+        await rig.connector.stop()
+    }
+
+    func testAPlainApprovalChangesNoRules() async throws {
+        let rig = try makeRig(suggestions: { _ in [Self.acceptEdits] })
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "x", images: [])
+        _ = await waitForPending(rig)
+        _ = try await rig.connector.approve(taskId: "claude:sess-auto", requestId: "toolu-1", decision: .allow)
+        let response = try await answer(rig)
+        XCTAssertNil(response["updatedPermissions"])
+        let modes = await rig.store.approvalModes
+        XCTAssertTrue(modes.isEmpty)
+        await rig.connector.stop()
+    }
+
+    func testAlwaysAllowAnEditSticksToTheProject() async throws {
+        let rig = try makeRig(tool: "Write", input: ["file_path": "a.txt", "content": "x"],
+                              suggestions: { _ in [Self.acceptEdits] })
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "写文件", images: [])
+        _ = await waitForPending(rig)
+        let offered = await grant(rig)
+        XCTAssertEqual(offered, .edits)
+        _ = try await rig.connector.approve(taskId: "claude:sess-auto", requestId: "toolu-1", decision: .allow,
+                                            answers: ApprovalGrant.answers)
+        let response = try await answer(rig)
+        XCTAssertEqual((response["updatedPermissions"] as? [[String: Any]])?.first?["mode"] as? String, "acceptEdits")
+        let mode = await rig.store.approvalMode(project: rig.project.path)
+        XCTAssertEqual(mode, .edits)
+        XCTAssertEqual(ClaudeConnector.arguments(resuming: nil, injection: nil, acceptsEdits: true).prefix(3),
+                       ["-p", "--permission-mode", "acceptEdits"], "下一条消息起的进程自己带上")
+        await rig.connector.stop()
+    }
+
+    /// 这些 Claude Code 也建议切到 acceptEdits，可切了之后照样会问：不能给一个不算数的「以后都允许」。
+    func testAlwaysAllowIsNotOfferedOutsideTheProjectOrForSettings() async throws {
+        for path in ["/etc/hosts", ".git/hooks/pre-commit", ".claude/settings.json"] {
+            let rig = try makeRig(tool: "Write", input: ["file_path": path, "content": "x"],
+                                  suggestions: { _ in [Self.acceptEdits] })
+            _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "写文件", images: [])
+            _ = await waitForPending(rig)
+            let offered = await grant(rig)
+            XCTAssertNil(offered, path)
+            await rig.connector.stop()
+        }
+        let rig = try makeRig(suggestions: { project in
+            [Self.acceptEdits, ["type": "addDirectories", "destination": "session",
+                                "directories": [project.deletingLastPathComponent().path]]]
+        })
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "x", images: [])
+        _ = await waitForPending(rig)
+        let offered = await grant(rig)
+        XCTAssertNil(offered, "要碰项目外的目录")
+        await rig.connector.stop()
+    }
+
+    func testSwitchingTheModeReachesTheRunningTurn() async throws {
+        let rig = try makeRig()
+        _ = try await rig.connector.start(projectPath: rig.project.path, prompt: "x", images: [])
+        _ = await waitForPending(rig)
+        await rig.store.setApprovalMode(.edits, project: rig.project.path)
+        await rig.connector.approvalModeChanged()
+        let url = rig.directory.appendingPathComponent("answer")
+        await assertEventually(timeout: 5) { FileManager.default.fileExists(atPath: url.path) }
+        let line = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(line["type"] as? String, "control_request")
+        XCTAssertEqual((line["request"] as? [String: String]), ["subtype": "set_permission_mode", "mode": "acceptEdits"])
+        await rig.connector.stop()
+    }
+
     // MARK: - 编解码
 
     func testControlRequestParsing() throws {
         let line = Data(#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}"#.utf8)
-        guard case .canUseTool(let id, let tool, let input, let toolUseID)? = ClaudeControlRequest(line: line) else {
+        guard case .canUseTool(let id, let tool, let input, let toolUseID, _)? = ClaudeControlRequest(line: line) else {
             return XCTFail("认得 can_use_tool")
         }
         XCTAssertEqual([id, tool, toolUseID], ["r1", "Bash", "t1"])

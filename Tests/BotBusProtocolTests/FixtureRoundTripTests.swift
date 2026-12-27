@@ -62,6 +62,8 @@ final class FixtureRoundTripTests: XCTestCase {
         roundTripCase(Snapshot.self, "plain/snapshot-dsh.json"),
         roundTripCase(Snapshot.self, "plain/snapshot-linux-host.json"),
         roundTripCase(Snapshot.self, "plain/snapshot-auto-approve.json"),
+        roundTripCase(Snapshot.self, "plain/snapshot-auto-edit.json"),
+        roundTripCase(Snapshot.self, "plain/snapshot-team-board.json"),
         roundTripCase(Snapshot.self, "plain/snapshot-request-phrases.json"),
     ] }
 
@@ -93,6 +95,8 @@ final class FixtureRoundTripTests: XCTestCase {
         roundTripCase(Command.self, "plain/command-follow-up-model.json"),
         roundTripCase(Command.self, "plain/command-start-task-model.json"),
         roundTripCase(Command.self, "plain/command-follow-up-auto-approve.json"),
+        roundTripCase(Command.self, "plain/command-follow-up-auto-edit.json"),
+        roundTripCase(Command.self, "plain/command-approve-always.json"),
         roundTripCase(Command.self, "plain/command-start-task-auto-approve.json"),
         roundTripCase(Command.self, "plain/command-approve.json"),
         roundTripCase(Command.self, "plain/command-approve-deny.json"),
@@ -111,6 +115,10 @@ final class FixtureRoundTripTests: XCTestCase {
         roundTripCase(Command.self, "plain/command-delete-task.json"),
         roundTripCase(Command.self, "plain/command-remove-project.json"),
         roundTripCase(Command.self, "plain/command-restart-connector.json"),
+        roundTripCase(Command.self, "plain/command-team-action-hand-off.json"),
+        roundTripCase(Command.self, "plain/command-team-action-send-back.json"),
+        roundTripCase(Command.self, "plain/command-team-action-create-card.json"),
+        roundTripCase(Command.self, "plain/command-team-action-set-paused.json"),
         roundTripCase(Command.self, "plain/command-start-task-new-project-parent.json"),
     ] }
 
@@ -130,6 +138,8 @@ final class FixtureRoundTripTests: XCTestCase {
         roundTripCase(Event.self, "plain/event-notify-secure-input.json"),
         roundTripCase(Event.self, "plain/event-notify-system-permission.json"),
         roundTripCase(Event.self, "plain/event-notify-approval-phrase.json"),
+        roundTripCase(Event.self, "plain/event-notify-team-card.json"),
+        roundTripCase(Event.self, "plain/event-notify-team-pause.json"),
         roundTripCase(Event.self, "plain/event-task-messages.json"),
         roundTripCase(Event.self, "plain/event-task-messages-with-attachments.json"),
     ] }
@@ -212,6 +222,10 @@ final class FixtureRoundTripTests: XCTestCase {
         "plain/invalid/command-restart-connector-missing-payload.json",
         "plain/invalid/command-start-task-parent-without-new-project.json",
         "plain/invalid/agent-info-can-restart-connectors-false.json",
+        "plain/invalid/agent-info-can-team-actions-false.json",
+        "plain/invalid/command-team-action-missing-payload.json",
+        "plain/invalid/command-team-action-missing-revision.json",
+        "plain/invalid/command-team-action-retry.json",
     ]
 
     // MARK: - 往返
@@ -749,6 +763,56 @@ final class FixtureRoundTripTests: XCTestCase {
         let start = try XCTUnwrap(decodeFixture(Command.self, "plain/command-start-task-auto-approve.json").startTask)
         XCTAssertEqual(start.autoApprove, true)
         XCTAssertNil(try XCTUnwrap(decodeFixture(Command.self, "plain/command-follow-up.json").followUp).autoApprove)
+    }
+
+    /// 协议 3.12：「自动修改文件」「以后都允许」与 BotBus 对话的标记。都只写 true，没有时整键省略。
+    func testAutoEditAlwaysAllowAndConversationFields() throws {
+        let snapshot = try decodeFixture(Snapshot.self, "plain/snapshot-auto-edit.json")
+        XCTAssertEqual(snapshot.agents[0].connectors.map(\.canAutoEdit), [true, true, nil])
+        XCTAssertEqual(snapshot.projects.map(\.autoEdit), [true, nil])
+        XCTAssertEqual(snapshot.tasks.map(\.autoEdit), [true, nil, true])
+        XCTAssertEqual(snapshot.tasks.map(\.conversation), [true, true, nil])
+        XCTAssertEqual(snapshot.tasks[0].pendingRequest?.alwaysAllow, AlwaysAllow(kind: .rules, items: ["Bash(npm test:*)"]))
+        XCTAssertEqual(snapshot.tasks[1].pendingRequest?.alwaysAllow, AlwaysAllow(kind: .commandPrefix, items: ["git", "fetch"]))
+        XCTAssertNil(try decodeFixture(TaskRecord.self, "plain/task-waiting-approval.json").pendingRequest?.alwaysAllow)
+
+        let followUp = try XCTUnwrap(decodeFixture(Command.self, "plain/command-follow-up-auto-edit.json").followUp)
+        XCTAssertEqual([followUp.autoApprove, followUp.autoEdit], [false, true])
+        XCTAssertEqual(try decodeFixture(Command.self, "plain/command-approve-always.json").approve?.always, true)
+        XCTAssertNil(try decodeFixture(Command.self, "plain/command-approve.json").approve?.always)
+    }
+
+    func testAutoEditNeedsAutoApproveOff() throws {
+        func followUp(_ extra: String) throws -> Command.FollowUp {
+            try ProtocolJSON.decoder().decode(Command.FollowUp.self, from: Data(#"{"taskId":"claude:1","prompt":"hi"\#(extra)}"#.utf8))
+        }
+        XCTAssertNoThrow(try followUp(#","autoApprove":false,"autoEdit":true"#))
+        for bad in [#","autoEdit":true"#, #","autoApprove":true,"autoEdit":true"#, #","autoApprove":false,"autoEdit":false"#] {
+            XCTAssertThrowsError(try followUp(bad), bad)
+        }
+        let start = #"{"source":"claude","projectPath":"/p","prompt":"hi","autoEdit":true}"#
+        XCTAssertThrowsError(try ProtocolJSON.decoder().decode(Command.StartTask.self, from: Data(start.utf8)))
+    }
+
+    func testAlwaysOnlyGoesWithAPlainAllow() throws {
+        func approve(_ extra: String) throws -> Command.Approve {
+            try ProtocolJSON.decoder().decode(Command.Approve.self, from: Data(#"{"taskId":"claude:1","requestId":"r",\#(extra)}"#.utf8))
+        }
+        XCTAssertEqual(try approve(#""decision":"allow","always":true"#).always, true)
+        for bad in [#""decision":"deny","always":true"#, #""decision":"allow","always":false"#,
+                    #""decision":"allow","always":true,"answers":{"0":["a"]}"#] {
+            XCTAssertThrowsError(try approve(bad), bad)
+        }
+    }
+
+    /// 范围的种类是开集：不认得的原样往返，但说不清放开了什么，手机不画按钮。
+    func testAlwaysAllowKindIsOpen() throws {
+        let future = try ProtocolJSON.decoder().decode(AlwaysAllow.self, from: Data(#"{"kind":"future","items":["x"]}"#.utf8))
+        XCTAssertEqual(future.kind, .unknown("future"))
+        XCTAssertFalse(future.isComplete)
+        XCTAssertEqual(String(decoding: try ProtocolJSON.encoder().encode(future), as: UTF8.self), #"{"items":["x"],"kind":"future"}"#)
+        XCTAssertFalse(AlwaysAllow(kind: .rules).isComplete)
+        XCTAssertTrue(AlwaysAllow(kind: .edits).isComplete)
     }
 
     /// 协议 3.6：ready 帧的 `minClientProtocol` 省略即不要求；写法不对的整帧拒收。Mac 发的仍是字节不变的 `{"type":"ready"}`。

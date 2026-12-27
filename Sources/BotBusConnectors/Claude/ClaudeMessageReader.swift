@@ -46,6 +46,24 @@ public struct ClaudeMessageReader: MessageReader {
         return (entries, hasMore)
     }
 
+    /// 按 id 读概要。SDK 脚本起的、没有目录的会话认不出来，返回 nil 由调用方用缓存；记录文件没了就抛错。
+    public func summary(taskId: String) async throws -> TaskRecord? {
+        let sessionID = try nativeTaskId(taskId, kind: .claude)
+        guard let url = Self.transcriptURL(sessionID: sessionID, in: paths().projectsDirectory) else {
+            throw ConnectorError("没找到这个会话的记录文件")
+        }
+        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let modifiedAt = values.contentModificationDate,
+              let entry = ClaudeSessionHistory.summarize(fileAt: url, size: values.fileSize ?? 0,
+                                                         modifiedAt: modifiedAt) else { return nil }
+        let name = ClaudeConnector.projectName(entry.projectPath)
+        return TaskRecord(id: taskId, agentId: "", source: .claude, title: entry.title ?? name,
+                          projectPath: entry.projectPath, projectName: name, status: .idle,
+                          lastMessage: entry.lastMessage, origin: .desktop, controllable: true,
+                          startedAt: ProtocolJSON.timestamp(entry.startedAt),
+                          updatedAt: ProtocolJSON.timestamp(entry.updatedAt), model: entry.model)
+    }
+
     /// 在 `~/.claude/projects` 下逐个目录找 `<sessionId>.jsonl`。目录名是把项目路径里的 `/`
     /// 换成 `-` 得到的，反解不回来，所以只能扫。
     static func transcriptURL(sessionID: String, in projectsDirectory: URL) -> URL? {
@@ -119,6 +137,8 @@ public struct ClaudeMessageReader: MessageReader {
     static func entries(from line: Substring, ordinal: Int, extractPaths: Bool = true) -> [TranscriptEntry] {
         guard let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return [] }
         let type = (object["type"] as? String) ?? (object["role"] as? String)
+        // 在本机就能答的斜杠命令（`/context`）：结果是一条 system 行，当成 agent 说的话。
+        if type == "system" { return localCommandOutput(object, ordinal: ordinal) }
         guard type == "user" || type == "assistant" else { return [] }
         // `isFiller` 已含 `isMeta`，另挡 resume / 中断时补的 `<synthetic>` 回复与 "[Request interrupted by user]"。
         guard object["isSidechain"] as? Bool != true, !ClaudeConnector.isFiller(object) else { return [] }
@@ -129,7 +149,11 @@ public struct ClaudeMessageReader: MessageReader {
         // transcript 的时间带毫秒；协议要秒精度（Relay 与客户端按字典序、按固定格式解析）。
         let timestamp = ProtocolJSON.timestamp(ClaudeSessionHistory.date(object["timestamp"]) ?? Date(timeIntervalSince1970: 0))
         var result: [TranscriptEntry] = []
-        if let entry = transcriptEntry(id: id, role: type == "user" ? .user : .agent, text: parts.text,
+        if type == "user", let text = parts.text, let output = localCommandText(text) {
+            return transcriptEntry(id: id, role: .agent, text: output, createdAt: timestamp).map { [$0] } ?? []
+        }
+        let text = type == "user" ? parts.text.map { slashCommandText($0) ?? $0 } : parts.text
+        if let entry = transcriptEntry(id: id, role: type == "user" ? .user : .agent, text: text,
                                        images: parts.images, createdAt: timestamp, extractPaths: extractPaths) {
             result.append(entry)
         }
@@ -139,6 +163,37 @@ public struct ClaudeMessageReader: MessageReader {
             }
         }
         return result
+    }
+
+    private static func localCommandOutput(_ object: [String: Any], ordinal: Int) -> [TranscriptEntry] {
+        guard object["subtype"] as? String == "local_command", object["isSidechain"] as? Bool != true,
+              let text = (object["content"] as? String).flatMap(localCommandText) else { return [] }
+        let timestamp = ProtocolJSON.timestamp(ClaudeSessionHistory.date(object["timestamp"]) ?? Date(timeIntervalSince1970: 0))
+        return transcriptEntry(id: (object["uuid"] as? String) ?? "line-\(ordinal)", role: .agent, text: text,
+                               createdAt: timestamp).map { [$0] } ?? []
+    }
+
+    /// 用户敲的斜杠命令在记录里是三段标签（`<command-message>`、`<command-name>`、`<command-args>`），
+    /// 还原成当初敲的那一行（`/code-review high`）。不是这种行返回 nil。
+    static func slashCommandText(_ text: String) -> String? {
+        guard text.trimmed.hasPrefix("<command-"), let name = tagged("command-name", in: text)?.trimmed, !name.isEmpty else { return nil }
+        let command = name.hasPrefix("/") ? name : "/" + name
+        let arguments = tagged("command-args", in: text)?.trimmed ?? ""
+        return arguments.isEmpty ? command : "\(command) \(arguments)"
+    }
+
+    /// `<local-command-stdout>` / `<local-command-stderr>` 里的正文，去掉终端颜色。不是这种行返回 nil。
+    static func localCommandText(_ text: String) -> String? {
+        guard text.trimmed.hasPrefix("<local-command-std") else { return nil }
+        let output = [tagged("local-command-stdout", in: text), tagged("local-command-stderr", in: text)]
+            .compactMap { $0 }.joined(separator: "\n")
+        return output.replacingOccurrences(of: "\u{1B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression).trimmed
+    }
+
+    private static func tagged(_ tag: String, in text: String) -> String? {
+        guard let open = text.range(of: "<\(tag)>"),
+              let close = text.range(of: "</\(tag)>", options: .backwards, range: open.upperBound..<text.endIndex) else { return nil }
+        return String(text[open.upperBound..<close.lowerBound])
     }
 
     /// 一次遍历内容块，同时取文字、图片与工具调用摘要。图片只看顶层的 `image {source: {type: base64, …}}`：

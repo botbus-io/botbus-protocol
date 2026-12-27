@@ -33,18 +33,6 @@ public struct CodexPaths: Sendable {
         "/Applications/Codex.app/Contents/Resources/codex",
     ]
 
-    /// 在指定的桌面 app 副本中查找 CLI。桥接重启必须用正在运行的那份 app，
-    /// 因为系统里可能存在多个同 bundle ID 的副本。
-    public static func detectCodexBinary(in appBundleURL: URL,
-                                         fileManager: FileManager = .default) -> String? {
-        let resources = appBundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-        let candidates = [
-            resources.appendingPathComponent("codex-cli/bin/codex"),
-            resources.appendingPathComponent("codex"),
-        ]
-        return candidates.first { fileManager.isExecutableFile(atPath: $0.path) }?.path
-    }
-
     public static func detectCodexBinary(fileManager: FileManager = .default) -> String? {
         #if os(Windows)
         return detectWindowsCodexBinary(fileManager: fileManager)

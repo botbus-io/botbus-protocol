@@ -20,9 +20,41 @@ public protocol MessageReader: Sendable {
     /// 产出的是 `TranscriptEntry` 而不是 `Message`：图片只报来源（文件路径或内嵌字节），
     /// 读字节、压缩、上传都在读取器之外做，读取器保持"只读、只解析"。
     func entries(taskId: String, limit: Int) async throws -> (entries: [TranscriptEntry], hasMore: Bool)
+
+    /// 按 id 读这个会话的概要，**不看观察者那 7 天的窗口**：电脑上的对话一直列着，隔了多久都要能认出它、
+    /// 回到原来的目录续聊。`agentId` 留空，由 `TaskStore` 盖章。默认 nil = 读不了，调用方用索引里的缓存。
+    /// 会话的记录确实没有了时抛错。
+    func summary(taskId: String) async throws -> TaskRecord?
+}
+
+/// 电脑上的对话页看到的一条消息：图片给的是本机来源，没有传到 Relay 的附件 id。
+public struct LocalMessage: Hashable, Sendable, Identifiable {
+    public var id: String { message.id }
+    public var message: Message
+    public var images: [ImageSource]
+    /// 从哪一端发出；nil = 不知道（在终端里打的，或对不上号），界面不标。
+    public var sentFrom: CommandOrigin?
+
+    public init(message: Message, images: [ImageSource] = [], sentFrom: CommandOrigin? = nil) {
+        self.message = message
+        self.images = images
+        self.sentFrom = sentFrom
+    }
+}
+
+public struct LocalTranscriptPage: Hashable, Sendable {
+    public var messages: [LocalMessage]
+    public var hasMore: Bool
+
+    public init(messages: [LocalMessage], hasMore: Bool) {
+        self.messages = messages
+        self.hasMore = hasMore
+    }
 }
 
 public extension MessageReader {
+    public func summary(taskId: String) async throws -> TaskRecord? { nil }
+
     /// 只要文字的调用方用这个；图片来源直接丢掉，`Message.attachments` 也不会有。
     public func messages(taskId: String, limit: Int) async throws -> (messages: [Message], hasMore: Bool) {
         let (entries, hasMore) = try await entries(taskId: taskId, limit: limit)
@@ -49,10 +81,23 @@ public func truncateMessage(_ text: String, limit: Int) -> String {
 ///
 /// 工具行不占对话名额：一轮里 Agent 常常连调几十次工具，按总条数截，40 条里剩不下几句人话。
 /// 工具行另有 `TaskMessages.maxToolMessages` 的上限，超了丢**最旧**的：最近在干什么最值得看。
+///
+/// 经 Relay 发给手机的上限（`TaskMessages.maxMessages`）由分发器在读之前截好，不在这里截：电脑上的对话页
+/// 直接读本机记录，向上翻时会要得更多。`limit` 不超过那个上限时，结果与手机看到的完全一致。
 public enum TranscriptWindow {
+    /// 一次最多读这么多条对话，再多界面也排不动。
+    public static let maxLimit = 2000
+
+    private static func clamped(_ limit: Int) -> Int { min(max(limit, 1), maxLimit) }
+
+    /// 工具行的上限随窗口按比例放大，手机那一档不变。
+    static func toolLimit(for limit: Int) -> Int {
+        max(TaskMessages.maxToolMessages, clamped(limit) * TaskMessages.maxToolMessages / TaskMessages.maxMessages)
+    }
+
     /// `ascending`：按时间升序的全部（或足够多的）条目。
     public static func latest(_ ascending: [TranscriptEntry], limit: Int) -> (entries: [TranscriptEntry], hasMore: Bool) {
-        let limit = min(max(limit, 1), TaskMessages.maxMessages)
+        let limit = clamped(limit)
         var start = ascending.startIndex
         var conversation = 0
         var hasMore = false
@@ -65,7 +110,7 @@ public enum TranscriptWindow {
             conversation += 1
         }
         let window = ascending[start...]
-        var excess = window.lazy.filter { $0.message.role == .tool }.count - TaskMessages.maxToolMessages
+        var excess = window.lazy.filter { $0.message.role == .tool }.count - toolLimit(for: limit)
         guard excess > 0 else { return (Array(window), hasMore) }
         let trimmed = window.filter { entry in
             guard entry.message.role == .tool, excess > 0 else { return true }
@@ -77,7 +122,7 @@ public enum TranscriptWindow {
 
     /// 倒着翻页的读取器（SQL）用：手上已有的条目（新的在前）够不够凑出窗口——对话条数超过 `limit` 才算够。
     public static func isEnough(_ newestFirst: [TranscriptEntry], limit: Int) -> Bool {
-        newestFirst.lazy.filter { $0.message.role != .tool }.count > min(max(limit, 1), TaskMessages.maxMessages)
+        newestFirst.lazy.filter { $0.message.role != .tool }.count > clamped(limit)
     }
 }
 

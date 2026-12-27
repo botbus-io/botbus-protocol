@@ -1,6 +1,6 @@
 # BotBus 协议
 
-版本 **3.11**（逐版本沿革见附录 A）。所有 JSON 字段 camelCase；时间为 ISO 8601 UTC 字符串，固定格式 `YYYY-MM-DDTHH:MM:SSZ`（秒精度，不带小数）；Relay 依赖该格式做字典序时间比较，Relay 自己生成的时间也遵守此格式。Swift 用 `ProtocolJSON.timestamp()`，TypeScript 用 `nowIso()`；枚举为字符串；可选字段缺省时整个键省略，不写 `null`。
+版本 **3.13**（逐版本沿革见附录 A）。所有 JSON 字段 camelCase；时间为 ISO 8601 UTC 字符串，固定格式 `YYYY-MM-DDTHH:MM:SSZ`（秒精度，不带小数）；Relay 依赖该格式做字典序时间比较，Relay 自己生成的时间也遵守此格式。Swift 用 `ProtocolJSON.timestamp()`，TypeScript 用 `nowIso()`；枚举为字符串；可选字段缺省时整个键省略，不写 `null`。
 
 Swift 实现是 `BotBusProtocol` 包，TypeScript 实现是 Relay 的 schema，Kotlin 实现（Android）是 `Protocol.kt`，密封层在同目录的 `Sealing.kt` / `SealedTypes.kt`。在 app 仓库里它们分别位于 `Packages/BotBusProtocol`、`relay/src/protocol.ts` 与 `android/core/src/main/kotlin/io/botbus/core/`；公开仓库 `botbus-io/botbus-protocol` 由 app 仓库自动同步，前两者在那里是 `Sources/BotBusProtocol` 与 `src/protocol.ts`。三端都必须通过 `protocol-fixtures/` 下全部样本的往返测试，且拒绝 `invalid/` 下的样本：顶层是线上的密封形状，`plain/` 是密文里的明文结构（见文末「Fixture 与类型对应」）。Swift 中 `Task` 命名为 `TaskRecord`。
 
@@ -9,9 +9,9 @@ Swift 实现是 `BotBusProtocol` 包，TypeScript 实现是 Relay 的 schema，K
 | 章 | 内容 |
 |---|---|
 | 总则 | Snapshot / Event / Command 三种载体、端到端加密、WebSocket 帧、版本握手、Relay HTTP 一览 |
-| 一、电脑与连接器 | AgentInfo、ConnectorInfo、ModelOption、Project、`setConnectorEnabled`、`restartConnector` |
+| 一、电脑与连接器 | AgentInfo、ConnectorInfo、ModelOption、Project、团队看板与 `teamAction`（3.13）、`setConnectorEnabled`、`restartConnector` |
 | 二、任务与状态 | Task、TaskStatus、`startTask` / `followUp` / `interrupt` |
-| 三、审批与提问 | PendingRequest、PendingQuestion、RequestPhrase（3.11）、`approve`、SystemPermissionNotice |
+| 三、审批与提问 | PendingRequest、PendingQuestion、RequestPhrase（3.11）、AlwaysAllow（3.12）、`approve`、SystemPermissionNotice |
 | 四、对话与附件 | Message、MessageAttachment、MessageFileRef、TaskMessages、`fetchMessages` / `fetchFile` |
 | 五、产物与文件 | Artifact、产物字节的加密、WorkingChanges、`fetchChanges` |
 | 六、屏幕共享与远程操作 | `remoteControl`、远程操作的加密、「操作电脑」工作区（3.7）、预览主机与隧道 |
@@ -38,7 +38,7 @@ Relay 另设防御性上限：合并后 `tasks` 最多保留 400 条（按 updat
 
 ### Command 一览
 
-`id` string（客户端生成 UUID）；`createdAt` string；`agentId` string（必填，指明目标电脑，Relay 据此路由）；`kind` `startTask` \| `followUp` \| `approve` \| `interrupt` \| `setConnectorEnabled` \| `restartConnector` \| `fetchMessages` \| `fetchFile` \| `fetchChanges` \| `remoteControl` \| `mergeWorktree` \| `deleteTask` \| `removeProject`；与 kind 同名的 payload 字段必须存在（两端解码时校验）；其余 payload 字段应省略，接收方以 kind 为准并忽略多余载荷。
+`id` string（客户端生成 UUID）；`createdAt` string；`agentId` string（必填，指明目标电脑，Relay 据此路由）；`kind` `startTask` \| `followUp` \| `approve` \| `interrupt` \| `setConnectorEnabled` \| `restartConnector` \| `fetchMessages` \| `fetchFile` \| `fetchChanges` \| `remoteControl` \| `mergeWorktree` \| `deleteTask` \| `removeProject` \| `teamAction`；与 kind 同名的 payload 字段必须存在（两端解码时校验）；其余 payload 字段应省略，接收方以 kind 为准并忽略多余载荷。
 
 每种命令的载荷在它所属的章里定义：
 
@@ -46,7 +46,7 @@ Relay 另设防御性上限：合并后 `tasks` 最多保留 400 条（按 updat
 |---|---|
 | `startTask`、`followUp`、`interrupt` | 二、任务与状态 |
 | `approve` | 三、审批与提问 |
-| `setConnectorEnabled`、`restartConnector`、`deleteTask`、`removeProject` | 一、电脑与连接器 |
+| `setConnectorEnabled`、`restartConnector`、`deleteTask`、`removeProject`、`teamAction` | 一、电脑与连接器 |
 | `fetchMessages`、`fetchFile` | 四、对话与附件 |
 | `fetchChanges`、`mergeWorktree` | 五、产物与文件 |
 | `remoteControl` | 六、屏幕共享与远程操作 |
@@ -99,7 +99,7 @@ Relay 只解析这些形状（`relay/src/protocol.ts` 的 `Sealed*`），`sealed
 
 - `SealedTask {id, agentId, updatedAt, sealed}`：Relay 按 id 合并、按 `updatedAt` 排序并截断（每台 200、合并 400）。
 - `SealedAgent {agentId, online, lastSeenAt, sealed?}`：`online` / `lastSeenAt` 由 Relay 维护，以外层为准；`sealed` 缺省 = 刚被认领、还没连上过。合并快照里电脑按 agentId 排序（名字在密文里，客户端自己排）。
-- `SealedProjects {agentId, sealed}`：一台电脑的整个项目列表（`[Project]`），只随 snapshot 事件整体替换；截断由 Mac 在发出前做。
+- `SealedProjects {agentId, sealed}`：一台电脑的整个项目列表（`[Project]`，3.13 起含团队看板），只随 snapshot 事件整体替换；截断由 Mac 在发出前做。
 - `SealedMessages {taskId, agentId, fetchedAt, sealed}`；`SealedResult {commandId, finishedAt, sealed? | error?}`：两者恰好一个，`error` 只有 Relay 自己造的 `"expired"`（它没有密钥）。
 - `SealedNotify {taskId, agentId, category, requestId?, sealed}`：`TASK_APPROVAL` 必带明文 `requestId`。
 - `SealedSnapshot {agents, tasks, projects, recentResults, recentMessages, seq, generatedAt}`；`SealedEvent` 同 Event（`kind` 明文，配套字段是密封形状，`taskRemoved.taskId` 明文）；`SealedCommand {id, agentId, createdAt, sealed}`：命令种类与载荷都在密文里，Relay 只路由、限长（整条 ≤ 16 KiB，含 base64 膨胀）。
@@ -229,6 +229,8 @@ Relay 仍看得见的元数据：pairId、各电脑的 agentId 与在线状态�
 | canRestartConnectors | true? | 电脑接受 `restartConnector`（手机上的「重启」）。省略 = 手机不显示「重启」，停止 / 启动照旧用 `setConnectorEnabled` |
 | canChooseProjectParent | true? | 新建项目时接受 `startTask.newProjectParent`（放在哪个目录下）。省略 = 只能建在 `projectsRoot` 下，手机不给选位置 |
 
+3.13 起 `AgentInfo.canTeamActions: true?`：电脑接受 `teamAction`（见「团队看板」）。同样只写 `true`；省略 = 看板只能看，手机不画操作按钮。
+
 ### HostCapabilities
 
 3.5 起。每个键都是可选布尔，**省略 = 支持**，`true` 与省略同义，只有 `false` 表示不支持；接收方遇到不认得的键一律忽略（以后加能力不用发手机版）。Linux 与 Windows 宿主报 `{"remoteControl": false, "previews": false}`，其余省略。没有屏幕，不能远程操作；也不开开发预览：「操作电脑」用的预览隧道第三期起两个宿主都有了（Linux 走 SwiftNIO、Windows 走 WinHTTP——Swift 静态 Linux SDK 的 libcurl 没编进 WebSocket），但托管 dev server、转发本机端口与 HMR 的 WebSocket 代理还没做。
@@ -253,7 +255,8 @@ Relay 仍看得见的元数据：pairId、各电脑的 agentId 与在线状态�
 | taskCount | integer | ≥ 0 |
 | lastError | string? | 截断 200 字 |
 | models | [ModelOption]? | 3.2 起。手机续聊时能换的模型，电脑排好序（默认的在前），1–24 个、按 `id` 不重复；省略 = 不能从手机换模型，手机不画入口。Codex 取 app-server 的 `model/list`（去掉 hidden，每代子进程握手完问一次），Claude Code 取 `claude` 自己报的那份（起一次不带 prompt 的 `claude -p`，控制协议 `initialize` 应答里的 `models`，即它 `/model` 选择器里的：别名 `opus` / `sonnet` / `haiku` / `fable` 与带版本的完整模型名如 `claude-fable-5`，同一系列的几个版本都能选，各带自己的强度档位；`default` 与 `id` 写不下的 `opus[1m]` 这类不报；启动时问一次，之后过期、换了 claude、选了列表里没有的模型时重问）。问不到时（老版本不报、没登录）退回 `--model` 认的别名 `fable` / `opus` / `sonnet` / `haiku`，强度从本机 `claude --help` 读取（Haiku 不报强度；CLI 不可用或未列出强度时省略 models），`displayName` 带别名当前指向的版本（「Opus 5.5」：取 transcript 里见过的完整模型名，只往高处抬；没见过的只显示系列名）；其余 agent 省略 |
-| canAutoApprove | boolean? | 3.3 起。**只写 `true`**：这个 agent 支持项目级自动批准（见「项目级自动批准」），不支持时整个键省略。目前 Codex 与 Claude Code 报；手机只对报了的 agent 画「审批」开关 |
+| canAutoApprove | boolean? | 3.3 起。**只写 `true`**：这个 agent 支持项目级自动批准（见「项目级自动批准」），不支持时整个键省略。目前 Codex、Claude Code、ACP 与 DeepSeek Harness 报；手机只对报了的 agent 画「审批」开关 |
+| canAutoEdit | boolean? | 3.12 起。**只写 `true`**：这个 agent 还支持「自动修改文件」那一档（见「项目级自动批准」），手机的「审批」多一档；没报的电脑只有逐条确认与自动批准两档 |
 | canDeleteTasks | boolean? | 3.8 起。只有 `true` 才支持永久删除原生会话记录；省略或 `false` = 不支持。当前 Codex 与 Claude Code 报，旧原生程序不支持删除 API 时命令仍可回失败，手机保留会话并显示原因 |
 | canStartTask | boolean? | 2.13 起。**只写 `false`**：这个 agent 不能从手机新建任务（ACP agent 没有启动命令、反向连接也没声明 `newSession`；3.1 起一档的 `dsh` 在电脑上找不到可执行文件、只看得见会话时也写）；能新建时整个键省略（不写 `true`）。手机的新建任务选择器不列 `false` 的 agent |
 
@@ -263,7 +266,7 @@ ModelOption（3.2）：`id` string（原样回到 `followUp.model`，会成为 a
 
 ### Project
 
-Project：`agentId`、`path`、`name`、`lastUsedAt` string，`pinned` boolean，`autoApprove` boolean?（3.3 起，**只写 `true`**：这个项目开了自动批准，见「项目级自动批准」；没开时整个键省略）。`agentId` 指明该项目路径所属的电脑——项目路径只在其所属电脑上有意义。`projects` 按 `lastUsedAt` 降序排列后再截断，使被丢弃的总是最久未用的；同值时按 `agentId`、`path` 次序稳定排序。
+Project：`agentId`、`path`、`name`、`lastUsedAt` string，`pinned` boolean，`autoApprove` boolean?（3.3 起，**只写 `true`**：这个项目的自动批准开着（包括没改过、用电脑默认的），见「项目级自动批准」；没开时整个键省略），`autoEdit` boolean?（3.12 起，**只写 `true`**：开的是「自动修改文件」；不和 `autoApprove` 同时出现），`board` TeamBoard?（3.13 起，这个项目的团队看板，见「团队看板」）。`agentId` 指明该项目路径所属的电脑——项目路径只在其所属电脑上有意义。`projects` 按 `lastUsedAt` 降序排列后截到 30 个，被丢弃的总是最久未用的；3.13 起带 `board` 的项目不参与丢弃，全部保留（看板的总量另有上限，见「团队看板」），所以看板超过 30 个时总数会超过 30；同值时按 `agentId`、`path` 次序稳定排序。
 
 ### 列表删除与命令：removeProject、deleteTask（3.8）
 
@@ -275,6 +278,95 @@ Project：`agentId`、`path`、`name`、`lastUsedAt` string，`pinned` boolean�
 - `deleteTask`：`taskId` string。只对报了 `canDeleteTasks` 且已停止的会话发送。电脑拒绝 `running` / `waitingApproval` / `waitingInput`、在途写命令与合并；预约删除期间不接该会话的续聊/审批/中断。Codex 使用 app-server `thread/delete`，不写数据库；上游同时删除派生子会话，确认文案须说明。Claude Code 只删除其数据目录内该 UUID 会话的顶层 `.jsonl` transcript（与 Agent SDK `delete_session` 的范围一致），拒绝软链接越界与路径注入。均不删除项目文件与源码。原生端确认后才永久隐藏该任务，避免旧观察快照把它补回来。
 
 HTTP 202 只表示 Relay 收到。手机等待 `CommandResult.ok == true` 才移出列表；失败保留项目/会话并显示原因，未确认/可重试网络失败沿用原 `command.id` / `createdAt`。确认选项默认不勾选；电脑离线、能力缺失、会话进行中时禁用并说明。非同步删除提供撤销，只恢复本次记录，不能撤销后来另一次删除。
+
+### 团队看板（3.13）
+
+电脑上可以给一个项目组一支 AI 团队：成员按流程一棒接一棒做卡片，每一棒是一条普通对话。`Project.board` 是给手机看的**摘要**；团队的规则、职责、skill、放权、定时与上限只在电脑上，不上线。省略 = 这个项目没有团队，或电脑读不出它的团队，或电脑不支持。
+
+TeamBoard：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| name | string | 团队名，截断 80 字 |
+| enabled | boolean | 人在电脑上看过团队、点了启用。`false` 时什么都不跑，手机只能看 |
+| pause | {kind, detail?}? | 有它 = 整队暂停着：不再起新的一棒，正在跑的不动。`kind`（开集）：`manual`（人按的）、`usageLimit`、`notSignedIn`、`signInExpired`、`teamChanged`（启用之后团队文件被 BotBus 以外的途径改过，要在电脑上确认才会接着做；手机不能解除，不画「继续」） |
+| members | [{id, name, external?, lead?}] | `external`：会对外操作（发布、发帖、发信）；`lead`：负责人，不出现在流程里。两个都只写 true |
+| flows | [{id, name, steps}] | `steps` 是每一步的成员 id，按顺序 |
+| cards | [TeamCard] | 按显示顺序：「待办」照电脑上的先后，其余按 `updatedAt` 降序 |
+| omittedCards | integer? | 放不下、没发来的卡片有几张，不算「完成」列（那一列只发最近 10 张）。省略 = 都在 |
+| brief | {text, createdAt}? | 负责人最近一份简报，截断 1000 字 |
+
+TeamCard：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | string | 卡片 id |
+| revision | string | 这张卡片此刻样子的标记，1–64 个字符。手机不解释、原样带回命令，见「命令：teamAction」 |
+| title / goal | string | 标题截断 80 字；目标截断 200 字，全文只在电脑上，可以是空串 |
+| flow | string | 流程 id。流程可能已被删掉，这时手机不显示流程名 |
+| steps | [string] | 每一步的成员 id，开始那一刻定下来，之后改流程不影响。还没开始时是 `[]`，手机按 `flow` 现在的步骤显示 |
+| stepIndex | integer | 做到第几步，从 0 起；等于 `steps` 的最后一个时，点头是「通过」而不是「交给下一位」 |
+| state | string（开集） | `todo` → 待办；`queued`（在排队）、`running` → 进行中；`waiting` → 等你；`done`、`dropped`（人选了不做）→ 完成。不认得的归到「进行中」 |
+| wait | {kind, detail?}? | 只在 `waiting` 时有：为什么等你，见下 |
+| actions | [string]（开集） | 手机此刻能对它做什么：`handOff`、`sendBack`、`start`、`stop`。由电脑算好，手机照着画按钮，不重做一遍状态判断；不认得的不画 |
+| result | {outcome, summary}? | 当前或最近一棒报的结果。`outcome`（开集）`done` \| `rework`（退给上一位）\| `needsUser`；`summary` 是成员的原话，截断 300 字 |
+| batons | [{step, member, attempt, taskId?, startedAt, endedAt?}] | 最近 12 棒，按时间升序，最后一个是当前或最近一棒。`step` 从 0 起，`attempt` 从 1 起。`taskId` 是这一棒的对话，还没起来时省略；返工接着用同一条对话，所以会重复；对话已不在 `tasks` 里时手机点不开，只显示名字。没有 `endedAt` = 还没结束 |
+| updatedAt | string | |
+
+`wait.kind` 是开集，手机按自己的语言写原因；不认得的写「在等你处理」。`detail` 是成员或系统的原话，截断 300 字，原样显示在原因下面：
+
+| `kind` | 意思 |
+|---|---|
+| `handoff` | 这一步做完了，等人点头 |
+| `approval` / `question` | 这一棒的对话在等审批 / 等回答。去那条对话里用 `approve` 处理，看板命令不管审批 |
+| `needsUser` | 成员自己说要人处理 |
+| `noReport` | 停下来了，却没报结果 |
+| `failed` / `timedOut` / `stopped` | 失败 / 超过一棒的最长时间 / 人按了停止 |
+| `reworkLimit` | 返工次数到上限 |
+| `mergeFailed` | 卡片的 worktree 合并不了 |
+| `externalUnclear` | 会对外操作的一棒断在半路，分不清做没做 |
+| `memberUnavailable` | 成员的 agent 或模型在电脑上用不了 |
+| `lost` | 电脑重启后找不到这一棒的对话 |
+
+**为什么放在 `Project` 上。** 看板的身份就是 `(agentId, path)`。项目列表本来就是一整块密文、随 `snapshot` 事件整体替换，所以 Relay 不用认识任何新东西，旧手机解开后忽略这个键。另外两条路都不行：新的 Event 种类，旧 Relay 会拒收整帧（`kind` 是信封外的闭集），要抬最低线；做成假任务，旧手机会把它当对话显示。代价是看板一变就要重发一次全量快照，因此有下面的上限与节奏。
+
+**大小。** 上限由电脑守（Swift 的 `TeamBoard.fitted`），接收方不因超长拒收：
+
+- 每份看板最多 60 张卡片、「完成」列最多 10 张，编码后（密封前的 UTF-8 JSON）≤ 48 KiB；一台电脑的全部看板合计 ≤ 96 KiB：从小到大分，小的用不完的让给大的，与项目顺序无关。
+- 放不下时先丢简报，再按「等你 → 进行中 → 待办 → 完成」的先后保留卡片，同一列里丢后面的。光是成员与流程就放不下的，这个项目不带看板。
+- 每段文字除字数外另限 4 倍字数的 UTF-8 字节，一个带几百个组合符号的「字」撑不满一份看板。
+- 96 KiB 密封后是 131 112 个字符，约 128 KiB：占 Relay 推送帧上限（512 KiB）的 25%、一条 1 MiB WebSocket 消息的 12.5%、每台电脑一份的分片存储上限（2 MiB）的 6.3%。10 台电脑都写满时合并快照约多 1.25 MiB，超过推送上限，Relay 照旧改推 `changed`，手机走 HTTP 取，不会失败。
+
+**电脑端要守的：**
+
+1. `revision` 由电脑算，凡是会改变「点这个按钮意味着什么」的变化都必须换一个：状态、步骤、当前一棒与它的结果、等待原因、标题、目标、流程。
+2. 执行命令前比对 `revision`，不一致就回失败、不执行。比对与执行之间不能有挂起点，否则两台手机同时点头会交接两次。
+3. `actions` 只是给手机画按钮的，命令到了仍按当时的状态重新判断。`externalUnclear` 的卡片不给 `handOff`、`sendBack`、`start`：重做可能把对外的一步做两遍，要在电脑上看过再决定；手机上只能停或看。
+4. 看板变化走 `snapshot` 事件，合并到每秒最多一次。截短要编码，只在看板变了时算一次并缓存，不要每次组快照都算。
+5. 有看板的项目不能被 30 个项目的截断丢掉，哪怕它最近没有任务。
+6. `pause.kind` 要如实填；只有一句话、没有种类时手机只能原样显示 `detail`，换不了语言。团队文件待确认时一律报 `teamChanged`，哪怕同时还因别的原因暂停着：手机靠它决定不画「继续」。这时 `setPaused(false)` 回 `ok: false`，`setPaused(true)` 也不能把它换成 `manual`，否则先暂停再继续就绕过了电脑上的确认。
+7. 属于某一棒的那一轮停下来时，不推对话自己的 `done` / `failed`（跑完空等下一句话的 `input` 也算停下）：要人处理的由 `teamCard` 说，自动交接、自动完成的什么都不推。等审批、等回答照旧由对话推。用户在早已结束的棒子上自己续聊的那一轮照普通对话推。归属说不准时照推，多一条好过谁都没说。
+8. 人自己按「停止」停下的（`wait.kind` 是 `stopped`）不推 `teamCard`，手机上按的、电脑上按的都一样；到了时限被停的是 `timedOut`，照推。
+9. `pause` 从没有变成自动的原因（`usageLimit`、`notSignedIn`、`signInExpired`、`teamChanged`）时推一条 `teamPause`，人按的 `manual` 不推，停着的时候换了原因也不再推。因同一件事停下的卡片、负责人那条对话的 `failed` 都不再各推一条。
+10. 团队或看板文件读不出来的项目不带 `board`，不能发一份空的：手机会以为卡片都没了。
+
+### 命令：teamAction（3.13）
+
+只发给报了 `AgentInfo.canTeamActions` 的电脑。载荷：`action` string，`projectPath` string（看板所在的 `Project.path`），其余字段按动作**恰好**带齐，多了少了整条拒绝：
+
+| `action` | 带的字段 | 效果 |
+|---|---|---|
+| `handOff` | `cardId`、`revision` | 点头：交给下一位；最后一步则是通过并完成（有 worktree 就合并） |
+| `sendBack` | `cardId`、`revision`、`reason`（非空白，≤ 1000 字） | 退回这一步，在原对话里返工，原因交给成员 |
+| `start` | `cardId`、`revision` | 开始「待办」里的卡片 |
+| `stop` | `cardId`、`revision` | 停掉正在跑的一棒，或把排队的拿下来 |
+| `createCard` | `card {title, goal, flow}`（标题非空白、≤ 80 字；目标 ≤ 2000 字、可为空串；`flow` 是流程 id） | 放进「待办」，不自动开始 |
+| `setPaused` | `paused` boolean | 整队暂停或继续。写的是目标状态，不是切换，重复收到也不会反过来。`pause.kind` 是 `teamChanged` 时不能继续：`paused: false` 回 `ok: false` |
+
+- **防止对着旧画面点头**：`revision` 是手机点的时候看到的 `TeamCard.revision`。电脑那边的卡片已经不是这一版，就回 `ok: false`、什么都不做；手机刷新后让人重新看过再点，不能自动换上新的 `revision` 重发。`createCard` 与 `setPaused` 不针对已有卡片，不带它。
+- 命令按 `id` 去重的规则不变，重试保留原 `id` 与 `createdAt`。
+- 手机发之前先按上表检查：不合格的命令电脑解不开，只回 ack、不回结果。写满的命令密封后仍在 16 KiB 以内。
+- 放开自动交接、改审批方式、重做对外的一步、换人、改团队、确认被改过的团队文件**不在协议里**，只能在电脑上做：丢了的手机不该能给团队放权。`action` 是闭集，加新动作要升协议版本并另报能力。
 
 ### 命令：setConnectorEnabled、restartConnector
 
@@ -307,15 +399,17 @@ HTTP 202 只表示 Relay 收到。手机等待 `CommandResult.ok == true` 才移
 | worktreePath | string? | 2.7 起。会话真实的工作目录，只在它是某个仓库的 git worktree 时出现（此时 `projectPath` 是主仓库），否则整个键省略。由 Agent 的 `TaskStore` 解析，连接器与观察者不感知：`<仓库>/.claude/worktrees/<名字>`（Claude app）按路径归到 `<仓库>`；其余路径里有一层 `worktrees` 目录的，读 worktree 自己的 `.git` 文件（`gitdir: <仓库>/.git/worktrees/<名字>`）得出主仓库，认出的对应关系在 Agent 本机持久化；已删掉又没记过的，在见过的主仓库与项目里恰好只有一个同名目录时归过去（Codex 的 worktree 以仓库命名），同名的有多个时不猜；工作目录是 worktree 里的子目录时，归到主仓库里的同一个子目录（`<worktree>/web` → `<仓库>/web`，3.4 起；之前一律归到 `<仓库>`），和普通会话按工作目录分项目同一口径；submodule、bare 仓库和不在 `worktrees` 目录下的手动 worktree 原样当项目。`Snapshot.projects` 里同样换成主仓库并去重。续聊仍在这个目录里跑；目录已被删掉时 `followUp` 回 `ok: false`，不退回主仓库 |
 | connectorId | string? | 2.13 起。是哪个 ACP agent，值取自清单或注册表里的 id：`[a-z0-9-]`，1–32 字符，不含冒号。只在 `source = acp` 时出现，且必须出现；其余来源带上它即整条拒绝 |
 | model | string? | 3.2 起。这条会话下一轮会用的模型，写法同 `ModelOption.id`；电脑知道时才有。Codex 取线程上记的（`thread/start` / `thread/resume` 的应答，只读观察读 `threads.model`），Claude 取手机选过的，其次 transcript 里最后一条 assistant 消息的模型对到 `models` 里指向它的那一项（`claude-opus-5-5` → `opus`，没有别名指着的 `claude-fable-5` → `claude-fable-5`；只有别名的那份列表按系列换成别名），列表里没有时省略 |
-| autoApprove | boolean? | 3.3 起。**只写 `true`**：这条会话的 `projectPath` 开了自动批准（同 `Project.autoApprove`，任务所在项目不在 `projects` 里时手机也看得到）；没开或 `outsideProject` 时整个键省略。由 Agent 的 `TaskStore` 附加，连接器与观察者不感知 |
+| autoApprove | boolean? | 3.3 起。**只写 `true`**：这条会话此刻实际生效的是自动批准。会话有自己的审批方式时以会话为准，优先于项目；没有时就是 `projectPath` 的设置（同 `Project.autoApprove`，任务所在项目不在 `projects` 里时手机也看得到）。所以它可以和 `Project.autoApprove` 不同，已有的会话显示哪一档只看 `Task`。没生效时整个键省略；`outsideProject` 的会话没有项目设置可看，只有会话自己定了才会带。由 Agent 的 `TaskStore` 附加，连接器与观察者不感知。见「项目级自动批准」 |
+| autoEdit | boolean? | 3.12 起。**只写 `true`**：这条会话此刻实际生效的是「自动修改文件」，规则同上（会话自己的优先于 `Project.autoEdit`），不和 `autoApprove` 同时出现 |
+| conversation | boolean? | 3.12 起。**只写 `true`**：这是在 BotBus 里（手机或电脑的对话页）聊过的对话。手机据此把它们排在前面，别处开的折叠到「其他会话」；由 Agent 按本机的对话索引附加，3.11 及更早的电脑一条都不带，手机照旧全部平铺 |
 | effort | string? | 3.2 起。下一轮的思考强度，写法同 `ModelOption.efforts` 的值；省略 = 不知道或按模型默认（不是"不思考"）。Codex 取线程上的 `reasoningEffort`，Claude 只在手机选过时有 |
 
 TaskStatus：`running` 有轮次进行中；`waitingApproval` 有 pendingRequest 且 kind ≠ input；`waitingInput` agent 等用户回复；`completed` 最近一轮正常结束；`failed` 最近一轮出错；`interrupted` 被中断；`idle` 超过 24 小时无活动。
 
 ### 命令：startTask、followUp、interrupt
 
-- startTask：`source` TaskSource，`projectPath` string，`prompt` string，`newProject` string?，`attachments` [MessageAttachment]?，`connectorId` string?（2.13 起，发给哪个 ACP agent：`source = acp` 时必填，其余来源必须省略，两者不符即整条拒绝），`model` string?，`effort` string?，`autoApprove` boolean?，`worktree` true?。2.6 起 `projectPath` 可为空串，表示「不在项目中」：Agent 在主目录下运行，OpenClaw 用它的默认工作区。`newProject`（2.6）是新项目的文件夹名：Agent 在自己的 `projectsRoot` 下建这个子文件夹再开始，`projectPath` 忽略（填空串）。名字只能是一层（去掉首尾空白后 1–80 字，不含 `/`、`\`、`:` 与控制字符，不以 `.` 开头）；同名目录已存在、名字不合法或 Agent 没有 `projectsRoot` 时回 `ok: false`，不复用已有目录。`attachments`（2.9 起）是手机发图开新任务，最多 4 张；带附件时 `prompt` 可为空串。`model` / `effort`（3.2 起，写法同 ModelOption）指定这条会话从第一轮起用的模型与思考强度，之后的续聊沿用，省略 = agent 默认；和 followUp 一样只有报了 `ConnectorInfo.models` 的 agent 收，其余带上它们回 `ok: false`（Agent 在建新项目文件夹、下载图之前就拒）。Codex 随第一轮 `turn/start` 发，Claude 在第一次 `claude -p` 就带 `--model` / `--effort` 并记在会话上。`autoApprove`（3.3 起）把这条会话所在项目（`newProject` 时是新建的文件夹）的自动批准设为开（`true`）或关（`false`），从第一轮起生效、之后沿用，省略 = 不动；只有报了 `ConnectorInfo.canAutoApprove` 的 agent 收，其余带上它回 `ok: false`，「不在项目中」（`projectPath` 为空串）带 `true` 也回 `ok: false`，都在建新项目文件夹、下载图之前就拒。`newProjectParent` string?（3.9 起）：新项目文件夹建在哪个目录下（电脑上的绝对路径，最长 1024 字），只和 `newProject` 一起出现（单独出现整条拒绝），省略 = `projectsRoot`。电脑检查它是绝对路径、已存在、是目录（软链接按解析后的目标算）、可写，`<newProjectParent>/<newProject>` 已存在时同样回 `ok: false`、不复用；只有报了 `AgentInfo.canChooseProjectParent` 的电脑收，其余带上它回 `ok: false`。建出来的文件夹是普通项目（不在 `projectsRoot` 下也一样），不算「不在项目中」。`worktree` `true`?（3.4 起）：在项目所在仓库新开一个 git worktree 再开始。Mac 以 `projectPath` 所在检出的仓库为准，在主仓库的 `.claude/worktrees/<6 位十六进制>` 建 worktree、新分支 `botbus/<同名>`，起点是 `projectPath` 所在那份检出当前分支的最新提交（通常是主仓库；`projectPath` 本身在仓库的另一个 worktree 里时是那个 worktree 检出的分支），合并也落回这个分支（`WorkingChanges.mergeTarget`）；`projectPath` 是仓库子目录时 cwd 取 worktree 里的同一子目录；主仓库没忽略 `.claude/worktrees/` 时往 `info/exclude` 追加一行。不是 git 仓库、还没有提交、detached HEAD、`projectPath` 是没被跟踪（或被忽略）的子目录（新 worktree 里没有它）时照旧在 `projectPath` 里跑，不报错。只写 true，只和非空 `projectPath` 一起出现，与 `newProject` 同时出现或 `source = openclaw` 时整条拒绝。连接器启动失败时删掉刚建的 worktree 与分支。同时带 `autoApprove` 时设的是手机选的项目（`projectPath`），不是新建的 worktree
-- followUp：`taskId` string，`prompt` string，`attachments` [MessageAttachment]?，`model` string?，`effort` string?，`autoApprove` boolean?。2.7 起 worktree 里的会话在原 worktree 里续聊；worktree 已被删掉时回 `ok: false`。`attachments`（2.9 起）同上，追问带图。`model` / `effort`（3.2 起，写法同 ModelOption）从这一轮起换模型与思考强度，之后的续聊沿用，省略 = 不换；只有报了 `ConnectorInfo.models` 的 agent 收，其余 agent 带上它们回 `ok: false`。Codex 随 `turn/start` 的 `model` / `effort` 发（app-server 记在线程上）；回答挂着的提问、或共用桌面时插进正在跑的那一轮（`turn/steer` 不收模型）时不换，`Task.model` 照旧，手机的选择跟着快照退回。Claude 只收 `ClaudeModels` 的别名与该模型支持的档，Agent 记在会话上，之后每次 `claude -p --resume` 都带 `--model` / `--effort`（换到 Haiku 时不再带强度）；`--resume` 分支出新 session 时跟过去。不认识的模型、这个模型没有的档位回 `ok: false`。`autoApprove`（3.3 起）把这条会话 `projectPath` 的自动批准设为开或关，从这一轮起生效、之后沿用，省略 = 不动；规则同 startTask（`outsideProject` 的会话带 `true` 回 `ok: false`）。设置在这一轮开始之前落地，这一轮失败也不回滚
+- startTask：`source` TaskSource，`projectPath` string，`prompt` string，`newProject` string?，`attachments` [MessageAttachment]?，`connectorId` string?（2.13 起，发给哪个 ACP agent：`source = acp` 时必填，其余来源必须省略，两者不符即整条拒绝），`model` string?，`effort` string?，`autoApprove` boolean?，`worktree` true?。2.6 起 `projectPath` 可为空串，表示「不在项目中」：Agent 在主目录下运行，OpenClaw 用它的默认工作区。`newProject`（2.6）是新项目的文件夹名：Agent 在自己的 `projectsRoot` 下建这个子文件夹再开始，`projectPath` 忽略（填空串）。名字只能是一层（去掉首尾空白后 1–80 字，不含 `/`、`\`、`:` 与控制字符，不以 `.` 开头）；同名目录已存在、名字不合法或 Agent 没有 `projectsRoot` 时回 `ok: false`，不复用已有目录。`attachments`（2.9 起）是手机发图开新任务，最多 4 张；带附件时 `prompt` 可为空串。`model` / `effort`（3.2 起，写法同 ModelOption）指定这条会话从第一轮起用的模型与思考强度，之后的续聊沿用，省略 = agent 默认；和 followUp 一样只有报了 `ConnectorInfo.models` 的 agent 收，其余带上它们回 `ok: false`（Agent 在建新项目文件夹、下载图之前就拒）。Codex 随第一轮 `turn/start` 发，Claude 在第一次 `claude -p` 就带 `--model` / `--effort` 并记在会话上。`autoApprove`（3.3 起）把这条会话所在项目（`newProject` 时是新建的文件夹）的自动批准设为开（`true`）或关（`false`），从第一轮起生效、之后沿用，省略 = 不动；只有报了 `ConnectorInfo.canAutoApprove` 的 agent 收，其余带上它回 `ok: false`，「不在项目中」（`projectPath` 为空串）带 `true` 也回 `ok: false`，都在建新项目文件夹、下载图之前就拒。`autoEdit` `true`?（3.12 起）：把那个项目设成「自动修改文件」，只写 true，而且必须和 `autoApprove: false` 一起（单独出现、或和 `true` 一起时整条拒绝）——不认得它的旧电脑就停在逐条确认，不会多放行。`newProjectParent` string?（3.9 起）：新项目文件夹建在哪个目录下（电脑上的绝对路径，最长 1024 字），只和 `newProject` 一起出现（单独出现整条拒绝），省略 = `projectsRoot`。电脑检查它是绝对路径、已存在、是目录（软链接按解析后的目标算）、可写，`<newProjectParent>/<newProject>` 已存在时同样回 `ok: false`、不复用；只有报了 `AgentInfo.canChooseProjectParent` 的电脑收，其余带上它回 `ok: false`。建出来的文件夹是普通项目（不在 `projectsRoot` 下也一样），不算「不在项目中」。`worktree` `true`?（3.4 起）：在项目所在仓库新开一个 git worktree 再开始。Mac 以 `projectPath` 所在检出的仓库为准，在主仓库的 `.claude/worktrees/<6 位十六进制>` 建 worktree、新分支 `botbus/<同名>`，起点是 `projectPath` 所在那份检出当前分支的最新提交（通常是主仓库；`projectPath` 本身在仓库的另一个 worktree 里时是那个 worktree 检出的分支），合并也落回这个分支（`WorkingChanges.mergeTarget`）；`projectPath` 是仓库子目录时 cwd 取 worktree 里的同一子目录；主仓库没忽略 `.claude/worktrees/` 时往 `info/exclude` 追加一行。不是 git 仓库、还没有提交、detached HEAD、`projectPath` 是没被跟踪（或被忽略）的子目录（新 worktree 里没有它）时照旧在 `projectPath` 里跑，不报错。只写 true，只和非空 `projectPath` 一起出现，与 `newProject` 同时出现或 `source = openclaw` 时整条拒绝。连接器启动失败时删掉刚建的 worktree 与分支。同时带 `autoApprove` 时设的是手机选的项目（`projectPath`），不是新建的 worktree
+- followUp：`taskId` string，`prompt` string，`attachments` [MessageAttachment]?，`model` string?，`effort` string?，`autoApprove` boolean?。2.7 起 worktree 里的会话在原 worktree 里续聊；worktree 已被删掉时回 `ok: false`。`attachments`（2.9 起）同上，追问带图。`model` / `effort`（3.2 起，写法同 ModelOption）从这一轮起换模型与思考强度，之后的续聊沿用，省略 = 不换；只有报了 `ConnectorInfo.models` 的 agent 收，其余 agent 带上它们回 `ok: false`。Codex 随 `turn/start` 的 `model` / `effort` 发（app-server 记在线程上）；回答挂着的提问时不换，`Task.model` 照旧，手机的选择跟着快照退回。Claude 只收 `ClaudeModels` 的别名与该模型支持的档，Agent 记在会话上，之后每次 `claude -p --resume` 都带 `--model` / `--effort`（换到 Haiku 时不再带强度）；`--resume` 分支出新 session 时跟过去。不认识的模型、这个模型没有的档位回 `ok: false`。`autoApprove`（3.3 起）把这条会话 `projectPath` 的自动批准设为开或关，从这一轮起生效、之后沿用，省略 = 不动；规则同 startTask（`outsideProject` 的会话带 `true` 回 `ok: false`）；`autoEdit`（3.12 起）同 startTask。会话有自己的审批方式时，这两个字段合起来必须就是它现在那一档（此时照常续聊，项目的设置不动），不同就整条回 `ok: false`，这一轮不开始，会话与项目的设置都不变；省略时照常续聊。这条先于 `outsideProject` 的规则：「不在项目中」的会话带回自己现在那一档不会被拒。设置在这一轮开始之前落地，这一轮失败也不回滚
 - interrupt：`taskId` string
 
 ### FailureDiagnosis（3.7）
@@ -337,11 +431,26 @@ TaskStatus：`running` 有轮次进行中；`waitingApproval` 有 pendingRequest
 
 ### PendingRequest 与 PendingQuestion
 
-PendingRequest：`id` string，`kind` `command` \| `fileChange` \| `permission` \| `input`，`summary` string（一行），`detail` string?（截断 2000 字），`question` string?（kind = input 时 agent 的提问），`questions` [PendingQuestion]?（2.14 起，1–8 道：kind = input 时是要用户回答的问题；挂在审批上时是「允许」的几种范围，见下），`summaryPhrase` RequestPhrase?、`detailPhrases` [RequestPhrase]?（3.11 起，见下「审批摘要的短语」）。
+PendingRequest：`id` string，`kind` `command` \| `fileChange` \| `permission` \| `input`，`summary` string（一行），`detail` string?（截断 2000 字），`question` string?（kind = input 时 agent 的提问），`questions` [PendingQuestion]?（2.14 起，1–8 道：kind = input 时是要用户回答的问题；挂在审批上时是「允许」的几种范围，见下），`summaryPhrase` RequestPhrase?、`detailPhrases` [RequestPhrase]?（3.11 起，见下「审批摘要的短语」），`alwaysAllow` AlwaysAllow?（3.12 起，见下「以后都允许」）。
 
 PendingQuestion（2.14）：`id` string（同一请求内唯一，作 `approve.answers` 的键；Claude 是问题下标 `"0"`、`"1"`…，Codex 是它自己的问题 id），`question` string，`header` string?（短标签），`multiSelect` `true`?（单选时整个键省略），`options` [{`label` string, `description` string?}]（最多 16 个，可以为空——只能打字答的问题）。有 `questions` 时 `question` 仍是写好选项的纯文字，给不认新字段的旧客户端看。客户端在**每道题都有选项**时画点选，选好后发 `approve {decision: allow, answers}`，`deny` 表示跳过不答；也可以照旧 `followUp` 一段文字，Agent 把它当作所有问题的回答（带图的 `followUp` 此时被拒，免得图被丢掉）。Claude 的 AskUserQuestion 经 `PermissionRequest` hook 到达，Agent 把它记为 `waitingInput`（不再是要批准的 `permission`），回答写进 hook 的 `updatedInput.answers`（问题原文 → label，多选用 `, ` 连接），与电脑上的提问框先答者生效；`allow` 却没带任何认得的答案时回 `ok: false`，请求继续挂着。
 
 审批（kind = `command` / `fileChange` / `permission`）也可以带 `questions`：那是「允许」的几种范围，不是要回答的问题——OpenClaw 的 exec 审批带一道单选 `scope`（「只这一次」/「以后都允许」，后者写进它的白名单）；ACP 的 `session/request_permission` 把 agent 的 `allow_once` / `allow_always` 选项按这个顺序列出（拒绝类的不列，那是「拒绝」按钮；agent 一个允许选项都没给时不带 `questions`）。客户端照旧显示命令与「拒绝」/「批准」，选项默认选第一个（第一个总是最保守的一次性允许），「批准」带 `answers`，「拒绝」不带；`answers` 缺失或认不出时 Agent 按第一个选项处理，所以旧客户端点「批准」的效果和 2.13 之前完全一样。
+
+### 以后都允许（3.12）
+
+`PendingRequest.alwaysAllow` 说明这条审批能不能「以后都允许」、会放开到什么范围；带了它，客户端在「拒绝 / 批准」旁多给一个按钮，点了发 `approve {decision: allow, always: true}`。只挂在审批上（`kind` 不是 `input`），不和 `questions` 同时出现——自带范围选项的（OpenClaw、ACP）照旧点选项。
+
+AlwaysAllow：`kind` string（开集），`items` [string]?（电脑上的原文，不翻译）。
+
+| kind | items | 放开的范围 |
+|---|---|---|
+| `rules` | 权限规则（`Bash(npm test:*)`） | 写进这个项目的规则，项目里不再问（Claude Code） |
+| `edits` | 省略 | 这个项目改成「自动修改文件」 |
+| `conversation` | 省略 | 只在这条会话里不再问同样的操作（Codex） |
+| `commandPrefix` | 命令开头的几个词，逐词一项 | 以它们开头的命令不再问，这台电脑上的所有项目都算（Codex 的 execpolicy） |
+
+客户端必须在点之前写清楚范围；不认得的 `kind`、该有 `items` 却没有时不给这个按钮。`items` 最多 20 个、合计 1000 字，放不下时电脑整个省略 `alwaysAllow`，不截断——截断后用户看到的就不是真正放开的范围。电脑收到 `always: true` 时以自己挂审批时记下的范围为准，不看手机回传；没有给过范围的只批这一次。
 
 ### 审批摘要的短语（3.11）
 
@@ -359,7 +468,7 @@ RequestPhrase：`kind` string（开集），`text` string?，`items` [string]?�
 | `requestCommand` | — | 请求执行命令 | Codex、OpenClaw 没给命令时 |
 | `editFiles` | `items`：文件名（最后一段）；`count`：总数，省略 = `items` 的个数 | 修改 <n> 个文件：<a>、<b>（`count` 大于 `items` 的个数时列表末尾加「…」，下面几种列表同样） | Codex |
 | `requestFileChange` | — | 请求修改文件 | Codex 没说改哪些文件时 |
-| `requestPermission` | `text`?：工具名 | <工具> 请求授权；没有工具名时「请求权限」 | DeepSeek Harness、Claude 没有工具名时 |
+| `requestPermission` | `text`?：工具名 | <工具> 请求授权；没有工具名时「请求权限」 | DeepSeek Harness、Codex 调 MCP 工具前、Claude 没有工具名时 |
 | `requestExtraPermissions` | — | 请求额外权限 | Codex 的 permissions 请求 |
 | `toolCall` | — | 工具调用 | ACP 工具调用没有标题时 |
 | `awaitingAnswer` | `text`：agent 名 | <agent> 在等你回答 | 提问没有标签也没有问题文字时 |
@@ -373,15 +482,19 @@ RequestPhrase：`kind` string（开集），`text` string?，`items` [string]?�
 - 电脑先建短语，再用 ConnectorKit 的 `RequestPhrase.chineseText` 拼出中文，两份说的是同一件事；手机 zh-Hans 的词条 key 就是这份原文，中文手机看到的与电脑写的一字不差。
 - 还没覆盖的电脑写的中文：审批「允许范围」的选项名（OpenClaw 的「只这一次」「以后都允许」，手机以 `approve.answers` 原样回传这个名字，要改得先给选项加 id），以及只给不认 `questions` 的旧手机看的 `question` 纯文字（「（可多选）」）。
 
-### 项目级自动批准（3.3）
+### 项目级自动批准（3.3，3.12 加「自动修改文件」）
 
-手机可以给一个项目（`(agentId, projectPath)`，worktree 里的会话按主仓库算）开「自动批准」：之后 Agent 替手机跑的轮次——`startTask`、`followUp` 起的那一轮，包括在桌面会话上续聊——里遇到审批（`kind` 为 `command` / `fileChange` / `permission`）直接按「只这一次允许」放行，不建 `pendingRequest`、不推 `TASK_APPROVAL`；提问（`kind = input`：Claude 的 AskUserQuestion、Codex 的 requestUserInput）照旧交给手机。电脑上自己跑的轮次不受影响，照旧由电脑处理；共用 Codex 桌面时，也只放行手机那一轮里的审批。
+电脑上的 BotBus 默认给所有项目与「不在项目中」的会话开着「自动批准」（此前的版本默认逐条确认；线上格式没变，手机照 `Project` / `Task` 上的键显示）；手机可以给一个项目（`(agentId, projectPath)`，worktree 里的会话按主仓库算）改成别的，或改回来。开着时， Agent 跑的轮次（手机发起的，以及电脑上 BotBus 对话页发起的）——`startTask`、`followUp` 起的那一轮，包括在桌面会话上续聊——里遇到审批（`kind` 为 `command` / `fileChange` / `permission`）直接按「只这一次允许」放行，不建 `pendingRequest`、不推 `TASK_APPROVAL`；提问（`kind = input`：Claude 的 AskUserQuestion、Codex 的 requestUserInput）照旧交给手机。在别的终端或 app 里自己跑的轮次不受影响。
 
-开关没有单独的命令：随下一条 `startTask` / `followUp` 的 `autoApprove` 一起发，之后沿用，状态从 `Project.autoApprove` / `Task.autoApprove` 读回。设置由 Agent 按项目路径持久化在本机（重启后仍在），对这台电脑上所有报了 `canAutoApprove` 的 agent 一起生效；只在这台电脑上，与别的电脑上同名路径无关。Codex 放行命令与改文件时回 `accept`，`permissions` 请求授出它要的那些、范围 `turn`；Claude Code 在 Agent 起的 `claude -p`（带 `--permission-prompt-tool stdio`）里经控制协议回 `allow`（手机那一轮的审批一律走这条，不靠 `PermissionRequest` hook：Claude Code 2.1.268 之前的 `-p` 不发它）。
+3.12 起中间多一档「自动修改文件」（`autoEdit`）：改项目目录里的文件直接放行，执行命令、改项目外的文件、其他权限照旧逐条问。两档互斥，报的时候最多带一个；电脑报了 `ConnectorInfo.canAutoEdit` 手机才给这一档。3.11 及更早的手机看不到 `autoEdit`，显示成逐条确认，不会误以为全都放行。
+
+电脑可以给单独一条会话定审批方式（协议里没有对应的命令，手机改不了），它优先于项目的设置，比项目宽或严都可以；续聊分支出的新 session 沿用。`Task.autoApprove` / `Task.autoEdit` 报的是会话实际生效的那一档，`Project.autoApprove` / `Project.autoEdit` 仍是项目自己的设置，两者可以不同：项目开着自动批准、会话自己定的是逐条确认时，`Project` 带 `autoApprove`、`Task` 两个键都不带。给这种会话发的 `followUp` 带了不同的审批方式时回 `ok: false`，不会转去改项目——那样对这条会话不生效，却把同项目的其他会话放宽了。协议没有专门的字段标出哪些会话是这样：团队成员的会话可以从 `Project.board` 认出来（任务 id 是某一棒的 `taskId`），手机据此不给改档；认不出的从命令结果得知。
+
+开关没有单独的命令：随下一条 `startTask` / `followUp` 的 `autoApprove` 一起发，之后沿用，状态从 `Project.autoApprove` / `Task.autoApprove` 读回（`autoEdit` 同理）。项目的设置由 Agent 按项目路径持久化在本机（重启后仍在），对这台电脑上所有报了 `canAutoApprove` 的 agent 一起生效；只在这台电脑上，与别的电脑上同名路径无关。Codex 放行命令与改文件时回 `accept`，`permissions` 请求授出它要的那些、范围 `turn`；ACP agent 由 Agent 选 `allow_once` 那项；Claude Code 在 Agent 起的 `claude -p`（带 `--permission-prompt-tool stdio`）里经控制协议回 `allow`（手机那一轮的审批一律走这条，不靠 `PermissionRequest` hook：Claude Code 2.1.268 之前的 `-p` 不发它）。
 
 ### 命令：approve
 
-- approve：`taskId` string，`requestId` string，`decision` `allow` \| `deny`，`answers` {string: [string]}?（2.14 起，回答 `PendingRequest.questions`：问题 id → 选中的 label，或自己打的字；只和 `allow` 一起出现）
+- approve：`taskId` string，`requestId` string，`decision` `allow` \| `deny`，`answers` {string: [string]}?（2.14 起，回答 `PendingRequest.questions`：问题 id → 选中的 label，或自己打的字；只和 `allow` 一起出现），`always` `true`?（3.12 起，按 `PendingRequest.alwaysAllow` 的范围以后都允许；只和 `allow` 一起、不和 `answers` 一起，否则整条拒绝；旧电脑忽略它，只批这一次）
 
 ### SystemPermissionNotice
 
@@ -717,7 +830,7 @@ WebSocket（三期）的细节：
 
 ### Notify
 
-Notify：`taskId` string，`category` `TASK_APPROVAL` \| `TASK_INPUT` \| `TASK_DONE` \| `TASK_FAILED`，`title` string，`body` string，`requestId` string?（TASK_APPROVAL 必填，Relay 收到时校验信封外面那一份），`agentName` string?（3.0 起：发通知的电脑名，由 Mac 在密封前填上，Relay 读不到），`kind` string?、`connectorName` string?、`hasScreenshot` boolean?（3.10 起，见下），`bodyPhrase` RequestPhrase?（3.11 起，见下）。
+Notify：`taskId` string，`category` `TASK_APPROVAL` \| `TASK_INPUT` \| `TASK_DONE` \| `TASK_FAILED`，`title` string，`body` string，`requestId` string?（TASK_APPROVAL 必填，Relay 收到时校验信封外面那一份），`agentName` string?（3.0 起：发通知的电脑名，由 Mac 在密封前填上，Relay 读不到），`kind` string?、`connectorName` string?、`hasScreenshot` boolean?（3.10 起，见下），`bodyPhrase` RequestPhrase?（3.11 起，见下），`teamCard` {projectPath, cardId, title, wait}?（3.13 起，见下），`teamPause` {projectPath, name, pause}?（3.13 起，见下）。
 
 `title` / `body` 是电脑写好的简体中文。3.10 起电脑另报通知**种类** `kind`，手机按自己的界面语言拼标题与固定说明（iPhone 的通知扩展与 Android 用同一套规则）；`title` / `body` 照写，留给旧手机。`kind` 是开集，每种只配一个类别：
 
@@ -729,11 +842,16 @@ Notify：`taskId` string，`category` `TASK_APPROVAL` \| `TASK_INPUT` \| `TASK_D
 | `done` | TASK_DONE | 「<connectorName> 任务完成」 | `body`（最后一条消息，原样） |
 | `failed` | TASK_FAILED | 「<connectorName> 任务失败」 | `body`（最后一条消息，原样） |
 | `systemPermission` | TASK_FAILED | 固定说明：电脑需要系统授权 | 固定说明：任务失败后检测到系统授权弹窗……；`hasScreenshot: true` 时多一句「可在 App 中查看截图」 |
+| `teamCard`（3.13） | TASK_INPUT | 按 `teamCard.title` 写：这张卡片在等你 | 按 `teamCard.wait` 写原因，有 `detail` 时跟在后面 |
+| `teamPause`（3.13） | TASK_INPUT | 按 `teamPause.name` 写：这个团队自动暂停了 | 按 `teamPause.pause` 写原因 |
 
 - `connectorName`：标题里的 agent 名（`Codex`、`Claude`、ACP agent 在注册表里的显示名），品牌名不翻译；随 `systemPermission` 以外的种类。缺了或是空白时手机标题退回 `title`。
 - `hasScreenshot`：只随 `systemPermission`，电脑截到了弹窗（截图在 `Task` / `CommandResult.systemPermission` 里）；只写 true 或省略。
 - 手机不认得的 `kind`、`kind` 与 `category` 对不上、或没有 `kind`（3.9 及更早的电脑）时，照旧显示 `title` / `body`。
 - `bodyPhrase`（3.11）：只随 `approval` / `input`，且 `body` 就是那条请求的 `summary` 时，带上它的 `summaryPhrase`（见「审批摘要的短语」）；手机照审批卡的规则写正文，写不出时显示 `body`。正文是问题原文、最后一条消息时不带。推送密文要塞进 APNs / FCM 的 4 KB，短语编码后超过 1 KB 时电脑不带它（按上面的截断规则建的摘要短语远小于这个数）。
+- `teamCard`（3.13）：只随 `teamCard`，看板上有卡片进了「等你」。`projectPath` 与 `cardId` 让手机点开后直达那张卡片，`wait` 同 `TeamCard.wait`。`wait.kind` 是 `approval` / `question` 时电脑**不发**这一种：那条对话自己的 `approval` / `input` 已经发了；`stopped` 也不发：是人自己按的。`taskId` 填当前一棒的对话，没有就是空串。沿用 TASK_INPUT 类别，旧 Relay 照收、旧手机照旧显示 `title` / `body`。手机收到后没有这份数据（路径太长时电脑整段省略）也按 `title` / `body` 显示。通知上不放「交给下一位」：点头要先看到卡片。
+- `teamPause`（3.13）：只随 `teamPause`，整队自动暂停了（`usageLimit`、`notSignedIn`、`signInExpired`、`teamChanged`），这时不一定有卡片在等人。`name` 是团队名，`pause` 同 `TeamBoard.pause`；人按的（`manual`）不发。`taskId` 一律是空串（信封内外都是），手机只凭密文里的 `projectPath` 进那个项目的看板、不定位到卡片；旧手机见空 `taskId` 不跳转。类别与缺这份数据时的显示同 `teamCard`。
+- `teamCard` / `teamPause` 编码后 ≤ 1 KB，超了先不带 `detail`，还超就整段省略（Swift 的 `TeamCardNotice.fitted` / `TeamPauseNotice.fitted`）；同一条推送的 `body` 不超过 200 字，整条才塞得进 4 KB。
 - 除上面这些，`body` 一律原样显示：提问与最后一条消息是 agent 的原话。3.10 的电脑不带 `bodyPhrase`，审批摘要照旧是电脑写的中文。
 
 ### 推送
@@ -812,6 +930,8 @@ Android 登记 Firebase Installation ID 后，Relay 用 FCM HTTP v1 发高优先
 - 「操作电脑」第三期（不改版本号）：Linux / Windows 宿主也报 `AgentInfo.workspace`（文件与终端，没有屏幕；`capabilities` 不变）；工作区补上 Windows 的路径写法与「此电脑」（空串）、失败码 `noTrash`（开集，旧手机按 `failed`）、目录项的 `undecodable`（可选，旧手机忽略）。三条最低线与宿主的 `minClientProtocol` 都不动；3.7–3.8 的手机连 Windows 宿主时路径的面包屑与「上一级」不完整（见计划 `docs/superpowers/plans/2026-10-04-remote-workspace-3-hosts.md` 关键决定 1）。
 - 版本 3.10 让**推送按手机的语言显示**：`Notify` 加 `kind`（开集：`approval` / `input` / `secureInput` / `done` / `failed` / `systemPermission`）、`connectorName` 与 `hasScreenshot`，手机按种类用本机语言拼标题与固定说明，电脑照旧写中文的 `title` / `body` 给旧手机（见「七、通知」）。都在推送密文里，Relay 只改版本号，三条最低线不动；新电脑配旧手机、旧电脑配新手机都显示原来的中文。
 - 版本 3.11 让**审批摘要按手机的语言显示**：`PendingRequest` 加 `summaryPhrase` / `detailPhrases`、`Notify` 加 `bodyPhrase`（类型 `RequestPhrase`，`kind` 开集），连接器写的「执行命令：…」「工作目录：…」等由手机用本机语言重写，agent 的原话照旧（见「审批摘要的短语」）。电脑照旧写中文的 `summary` / `detail` / `body` 给旧手机；短语里不认得或缺参数的，手机整段退回中文原文。都在密文里，Relay 只改版本号，三条最低线不动。
+- 版本 3.12 让手机的审批和电脑上的对话页一致，并认出 BotBus 自己的对话：**自动修改文件**（`ConnectorInfo.canAutoEdit`、`Project.autoEdit` / `Task.autoEdit`、`startTask` / `followUp.autoEdit`，见「项目级自动批准」）、**以后都允许**（`PendingRequest.alwaysAllow`、`approve.always`）、`Task.conversation`。都是旧端能忽略的可选字段、都在密文里，Relay 只改版本号，三条最低线不动；旧电脑收到 `autoEdit` 停在逐条确认、收到 `always` 只批这一次，都不会多放行。
+- 版本 3.13 加入**团队看板**（见「团队看板」）：`Project.board`、命令 `teamAction`、`AgentInfo.canTeamActions`、推送种类 `teamCard` 与 `teamPause`。看板在项目列表的密文里，命令种类在命令的密文里，推送沿用 TASK_INPUT 类别：Relay 只改版本号，三条最低线不动，发布没有先后要求。旧手机忽略看板、推送显示电脑写的中文；旧电脑不报能力，新手机也就不发命令。和 2026-11 那版走工作区预览的团队页（见上）无关。
 
 ## 附录 B：Fixture 与类型对应
 
@@ -845,6 +965,10 @@ Android 登记 Firebase Installation ID 后，Relay 用 FCM HTTP v1 发高优先
 | event-notify-system-permission.json | Event notify（3.10 `systemPermission`，`taskId` 为空、带 `hasScreenshot`） |
 | event-notify-approval-phrase.json | Event notify（3.11 审批推送带 `bodyPhrase: runCommand`） |
 | snapshot-request-phrases.json | Snapshot（3.11 审批摘要的短语：Codex 的命令带理由与工作目录、改 23 个文件只列 2 个、额外权限、提问的选项与其余问题数，DeepSeek Harness 的「bash 请求授权」） |
+| snapshot-team-board.json | Snapshot（3.13 的 `canTeamActions`；一个项目的看板有五张卡片：等点头且返工过、对外的一步断在半路而没有任何按钮、对话还没起来、没开始、已完成；一个因额度用完暂停；一个没有团队；一个因团队文件被改过暂停） |
+| event-notify-team-card.json | Event notify（3.13 `kind: teamCard`） |
+| event-notify-team-pause.json | Event notify（3.13 `kind: teamPause`，`taskId` 是空串） |
+| snapshot-auto-edit.json | Snapshot（3.12 的 `canAutoEdit`，带 `autoEdit` 的项目与任务，BotBus 对话的 `conversation`，审批带 `alwaysAllow`） |
 | frame-agent-event.json | AgentFrame |
 | frame-agent-ready.json | AgentReadyFrame（Mac 的 ready 帧，不带 `minClientProtocol`） |
 | frame-agent-ready-min-client.json | AgentReadyFrame（3.6 带 `minClientProtocol: "3.5"`，Linux 宿主） |
@@ -895,6 +1019,8 @@ Android 登记 Firebase Installation ID 后，Relay 用 FCM HTTP v1 发高优先
 | command-start-task-model.json | Command（3.2 startTask 指定模型与强度） |
 | command-follow-up-auto-approve.json | Command（3.3 followUp 关掉项目的自动批准） |
 | command-start-task-auto-approve.json | Command（3.3 startTask 打开项目的自动批准） |
+| command-follow-up-auto-edit.json | Command（3.12 followUp 改成「自动修改文件」：`autoApprove: false` 加 `autoEdit: true`） |
+| command-approve-always.json | Command（3.12 approve 带 `always`） |
 | command-start-task-acp.json | Command（2.13 startTask 发给某个 ACP agent，带 connectorId） |
 | command-set-connector-enabled-acp.json | Command（2.13 开关某个 ACP agent，带 connectorId） |
 | command-start-task-worktree.json | Command（3.4 startTask 带 `worktree: true`） |
@@ -928,6 +1054,8 @@ Android 登记 Firebase Installation ID 后，Relay 用 FCM HTTP v1 发高优先
 | invalid/command-start-task-worktree-outside-project.json | 必须被拒绝：`projectPath` 为空串（不在项目中）却带 `worktree` |
 | invalid/agent-info-worktrees-false.json | 必须被拒绝：`worktrees` 只写 true，不能写 false |
 | invalid/agent-info-workspace-false.json | 必须被拒绝：`workspace` 只写 true，不能写 false |
+
+3.13 样本（`plain/` 内）：`command-team-action-hand-off.json` / `-send-back.json` / `-create-card.json` / `-set-paused.json` → Command；`invalid/agent-info-can-team-actions-false.json`（只写 true）、`invalid/command-team-action-missing-payload.json`、`invalid/command-team-action-missing-revision.json`（没说看到的是哪一版）、`invalid/command-team-action-retry.json`（协议里没有的动作）→ 必须拒绝。
 
 3.9 样本（`plain/` 内）：`command-restart-connector.json`（ACP agent）/ `command-start-task-new-project-parent.json` → Command；`agent-info-agent-control.json` → AgentInfo；`invalid/command-restart-connector-missing-payload.json`、`invalid/command-start-task-parent-without-new-project.json`（`newProjectParent` 没配 `newProject`）、`invalid/agent-info-can-restart-connectors-false.json`（只写 true）→ 必须拒绝。两条 Command 的根目录密封版由 `scripts/seal-fixtures.mjs` 生成。
 

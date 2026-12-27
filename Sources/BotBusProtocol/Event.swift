@@ -23,6 +23,12 @@ public struct Notify: Codable, Hashable, Sendable {
         case failed
         /// 失败后检测到系统授权弹窗（协议 2.10）：标题与正文都是固定说明，`hasScreenshot` 决定提不提截图。
         case systemPermission
+        /// 协议 3.13：看板上有卡片进了「等你」。标题与正文由手机按 `teamCard` 写；等审批、等回答的不发这一种，
+        /// 那条对话自己的 `approval` / `input` 已经发了。
+        case teamCard
+        /// 协议 3.13：整队自动暂停了（额度用完、没登录、登录过期、团队文件被改过），文案由手机按 `teamPause` 写。
+        /// 人按的暂停不发。
+        case teamPause
         /// 这个版本还不认得的种类。
         case unknown(String)
 
@@ -34,6 +40,8 @@ public struct Notify: Codable, Hashable, Sendable {
             case "done": self = .done
             case "failed": self = .failed
             case "systemPermission": self = .systemPermission
+            case "teamCard": self = .teamCard
+            case "teamPause": self = .teamPause
             default: self = .unknown(rawValue)
             }
         }
@@ -46,6 +54,8 @@ public struct Notify: Codable, Hashable, Sendable {
             case .done: "done"
             case .failed: "failed"
             case .systemPermission: "systemPermission"
+            case .teamCard: "teamCard"
+            case .teamPause: "teamPause"
             case .unknown(let value): value
             }
         }
@@ -54,7 +64,7 @@ public struct Notify: Codable, Hashable, Sendable {
         public var category: Category? {
             switch self {
             case .approval: .taskApproval
-            case .input, .secureInput: .taskInput
+            case .input, .secureInput, .teamCard, .teamPause: .taskInput
             case .done: .taskDone
             case .failed, .systemPermission: .taskFailed
             case .unknown: nil
@@ -88,10 +98,15 @@ public struct Notify: Codable, Hashable, Sendable {
     /// 协议 3.11：只随 `approval` / `input`，且 `body` 就是那条请求的摘要时：摘要那一句（`PendingRequest.summaryPhrase`），
     /// 手机据此用自己的语言写正文；写不出时照旧显示 `body`。
     public var bodyPhrase: RequestPhrase?
+    /// 协议 3.13：只随 `teamCard`：是哪张卡片、为什么等你。路径长得放不进推送时省略，手机照旧显示 `title` / `body`。
+    public var teamCard: TeamCardNotice?
+    /// 协议 3.13：只随 `teamPause`：哪个团队、为什么停。放不进推送时省略，手机照旧显示 `title` / `body`。
+    public var teamPause: TeamPauseNotice?
 
     public init(taskId: String, category: Category, title: String, body: String, requestId: String? = nil,
                 agentName: String? = nil, kind: Kind? = nil, connectorName: String? = nil, hasScreenshot: Bool? = nil,
-                bodyPhrase: RequestPhrase? = nil) {
+                bodyPhrase: RequestPhrase? = nil, teamCard: TeamCardNotice? = nil,
+                teamPause: TeamPauseNotice? = nil) {
         self.taskId = taskId
         self.category = category
         self.title = title
@@ -102,6 +117,8 @@ public struct Notify: Codable, Hashable, Sendable {
         self.connectorName = connectorName
         self.hasScreenshot = hasScreenshot
         self.bodyPhrase = bodyPhrase
+        self.teamCard = teamCard
+        self.teamPause = teamPause
     }
 
     public static func approval(taskId: String, requestId: String, title: String, body: String, agentName: String? = nil) -> Notify {

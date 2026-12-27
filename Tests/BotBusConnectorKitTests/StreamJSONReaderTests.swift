@@ -34,6 +34,42 @@ final class StreamJSONReaderTests: XCTestCase {
     }
     #endif
 
+    /// 形状取自真实的 `claude -p --include-partial-messages`（2.1.358）：整段 `assistant` 行在 `content_block_stop` 之前到，
+    /// 它的 `uuid` 就是 transcript 里那一行的 `uuid`。
+    func testPartialMessagesBecomeDeltasAndKeepTheTranscriptID() throws {
+        let pipe = Pipe()
+        let finished = expectation(description: "finished")
+        let outputs = Locked<[StreamJSONReader.Output]>([])
+        let reader = StreamJSONReader(handle: pipe.fileHandleForReading)
+        reader.onOutput = { id, output in
+            XCTAssertEqual(id, "s")
+            outputs.withLock { $0.append(output) }
+        }
+        reader.onFinished = { _ in finished.fulfill() }
+        reader.start()
+        let lines = [
+            #"{"type":"system","subtype":"init","session_id":"s"}"#,
+            #"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"msg_1"}}}"#,
+            #"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"想"}}}"#,
+            #"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"你"}}}"#,
+            #"{"type":"stream_event","parent_tool_use_id":"tool_1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"子代理"}}}"#,
+            #"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"好"}}}"#,
+            #"{"type":"assistant","uuid":"line-1","parent_tool_use_id":null,"message":{"id":"msg_1","content":[{"type":"text","text":"你好"}]}}"#,
+            #"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":1}}"#,
+            #"{"type":"assistant","uuid":"line-2","parent_tool_use_id":null,"message":{"id":"msg_1","content":[{"type":"tool_use","name":"Bash"}]}}"#,
+            #"{"type":"assistant","uuid":"line-3","parent_tool_use_id":null,"message":{"id":"msg_2","content":[{"type":"text","text":"没有增量"}]}}"#,
+            #"{"type":"result","subtype":"success","result":"没有增量"}"#,
+        ]
+        try pipe.fileHandleForWriting.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+        try pipe.fileHandleForWriting.close()
+        wait(for: [finished], timeout: 2)
+        XCTAssertEqual(outputs.current, [
+            .delta(item: "msg_1#1", text: "你"), .delta(item: "msg_1#1", text: "好"),
+            .message(item: "msg_1#1", messageID: "line-1", text: "你好"), .activity,
+            .message(item: "line-3", messageID: "line-3", text: "没有增量"),
+        ])
+    }
+
     func testClaudeStreamKeepsSessionAndFinalTextWhileIgnoringUnknownLines() throws {
         let pipe = Pipe()
         let finished = expectation(description: "stream finished")

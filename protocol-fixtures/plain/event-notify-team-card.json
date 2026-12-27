@@ -1,0 +1,19 @@
+{
+  "kind": "notify",
+  "notify": {
+    "taskId": "codex:01a0b000-0000-7000-8000-000000000313",
+    "category": "TASK_INPUT",
+    "title": "「沙发场景短视频」在等你",
+    "body": "做视频做完了，等你点头交给发视频。",
+    "agentName": "Demo 的 MacBook Pro",
+    "kind": "teamCard",
+    "teamCard": {
+      "projectPath": "/Users/demo/Projects/growth",
+      "cardId": "5f0c1d2e-3a4b-4c5d-8e6f-708192a3b4c1",
+      "title": "沙发场景短视频",
+      "wait": {
+        "kind": "handoff"
+      }
+    }
+  }
+}

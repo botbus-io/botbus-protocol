@@ -257,7 +257,9 @@ public final class ConnectorRegistry: @unchecked Sendable {
                                  // 本机没装时报了也选不了。
                                  models: probe.available ? snapshot.4[descriptor.kind] : nil,
                                  canAutoApprove: probe.available && descriptor.kind.supportsAutoApprove ? true : nil,
-                                 canDeleteTasks: probe.available && [.codex, .claude].contains(descriptor.kind) ? true : nil)
+                                 canDeleteTasks: probe.available && [.codex, .claude].contains(descriptor.kind) ? true : nil,
+                                 // 两档自动用的是同一条审批通道，能一个就能另一个。
+                                 canAutoEdit: probe.available && descriptor.kind.supportsAutoEdit ? true : nil)
         }
         let acp = snapshot.2.map { entry in
             ConnectorInfo(kind: .acp, connectorId: entry.id,
@@ -299,12 +301,16 @@ public extension ConnectorKind {
     }
 
     /// 这个来源支不支持项目级自动批准（协议 3.3 的 `ConnectorInfo.canAutoApprove`）：Agent 替手机跑的轮次里
-    /// 遇到审批能不能直接放行。Codex（app-server 的审批请求）与 Claude Code（`PermissionRequest` hook）能；
-    /// 其余要么没有审批通道，要么审批带着自己的范围选项，不报。分发器据此拒掉带 `autoApprove` 的命令。
+    /// 遇到审批能不能直接放行。Codex（app-server 的审批请求）、Claude Code（控制协议）与 BotBus 自己拉起的 ACP 子进程
+    /// （`session/request_permission`，DeepSeek Harness 也走它）能；Hermes、Pi 没有审批通道，OpenClaw 的审批归它自己的
+    /// Gateway，不报。分发器据此拒掉带 `autoApprove` 的命令。
     public var supportsAutoApprove: Bool {
         switch self {
-        case .codex, .claude: true
-        case .hermes, .pi, .openclaw, .dsh, .acp: false
+        case .codex, .claude, .acp, .dsh: true
+        case .hermes, .pi, .openclaw: false
         }
     }
+
+    /// 还有没有「自动修改文件」那一档（协议 3.12 的 `ConnectorInfo.canAutoEdit`）：ACP 的审批分不清是不是只改项目里的文件。
+    public var supportsAutoEdit: Bool { self == .codex || self == .claude }
 }

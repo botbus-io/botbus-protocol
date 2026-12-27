@@ -11,18 +11,24 @@ public struct Project: Codable, Hashable, Sendable, Identifiable {
     /// 协议 3.3：这个项目开了「自动批准」——手机发起的轮次里，报了 `ConnectorInfo.canAutoApprove` 的 agent
     /// 遇到审批直接放行，不再逐条问手机。只写 true，没开时整个键省略。由 Agent 的 TaskStore 附加，连接器与观察者不感知。
     public var autoApprove: Bool?
+    /// 协议 3.12：这个项目开了「自动修改文件」——改项目里的文件不问，执行命令仍逐条问。只写 true，和 `autoApprove` 互斥。
+    public var autoEdit: Bool?
+    /// 协议 3.13：这个项目的团队看板。省略 = 没有团队，或这台电脑不报。
+    public var board: TeamBoard?
 
     public init(agentId: String, path: String, name: String, lastUsedAt: String, pinned: Bool,
-                autoApprove: Bool? = nil) {
+                autoApprove: Bool? = nil, autoEdit: Bool? = nil, board: TeamBoard? = nil) {
         self.agentId = agentId
         self.path = path
         self.name = name
         self.lastUsedAt = lastUsedAt
         self.pinned = pinned
         self.autoApprove = autoApprove
+        self.autoEdit = autoEdit
+        self.board = board
     }
 
-    private enum CodingKeys: String, CodingKey { case agentId, path, name, lastUsedAt, pinned, autoApprove }
+    private enum CodingKeys: String, CodingKey { case agentId, path, name, lastUsedAt, pinned, autoApprove, autoEdit, board }
 }
 
 public struct CommandResult: Codable, Hashable, Sendable {

@@ -33,7 +33,7 @@ final class AgentToolsInjectionTests: XCTestCase {
 
     func testInstructionsInterpolateCLIPath() {
         let text = AgentToolsInstructions.text(cliPath: cliPath)
-        XCTAssertTrue(text.hasPrefix("This task was sent from the user's phone through BotBus."))
+        XCTAssertTrue(text.hasPrefix("The user follows this task in BotBus, often on their phone"))
         XCTAssertTrue(text.contains("or the CLI at `\(cliPath)`"))
         XCTAssertTrue(text.contains("`share_preview`"))
         XCTAssertTrue(text.contains("`share_file`"))
@@ -51,6 +51,31 @@ final class AgentToolsInjectionTests: XCTestCase {
         XCTAssertEqual(server["args"] as? [String], ["mcp"])
         XCTAssertEqual(server["env"] as? [String: String], value.environment)
         XCTAssertFalse(value.mcpConfigJSON().contains("\\/"), "路径不转义斜杠，便于人读")
+    }
+
+    /// 连上的应用各多一个 MCP server；登录令牌不在 BotBus 手里以外的任何地方，agent 只拿到一个连接 id。
+    func testConnectionsAndCredentialsAreInjected() throws {
+        var configuration = AgentToolsConfiguration(cliPath: cliPath, toolsURL: "http://127.0.0.1:4567")
+        configuration.connections = [AgentToolsConnection(id: "github", name: "GitHub")]
+        configuration.credentials = true
+        let value = AgentToolsInjection(configuration: configuration, token: "tok-123")
+        XCTAssertEqual(value.environment["BOTBUS_CREDENTIALS"], "1")
+        let parsed = try JSONSerialization.jsonObject(with: Data(value.mcpConfigJSON().utf8)) as? [String: Any]
+        let servers = try XCTUnwrap(parsed?["mcpServers"] as? [String: [String: Any]])
+        XCTAssertEqual(Set(servers.keys), ["botbus", "botbus-github"])
+        XCTAssertEqual(servers["botbus-github"]?["args"] as? [String], ["mcp", "--connection", "github"])
+        // 应用的工具能改用户的数据，照审批方式问；只有 BotBus 自己的免问。
+        let arguments = value.claudeArguments()
+        XCTAssertEqual(arguments.last, "mcp__botbus")
+        guard case .object(let codex) = value.codexConfig() else { return XCTFail() }
+        XCTAssertEqual(codex["mcp_servers.botbus-github.args"], .array([.string("mcp"), .string("--connection"), .string("github")]))
+        XCTAssertEqual(codex["mcp_servers.botbus.tools.get_credential.approval_mode"]?.stringValue, "approve")
+        XCTAssertNil(codex["mcp_servers.botbus-github.tools.get_credential.approval_mode"])
+        XCTAssertEqual(AcpMcpServer.botbus(value).map(\.name), ["botbus", "botbus-github"])
+        XCTAssertTrue(value.instructions.contains("botbus-github") && value.instructions.contains("get_credential"))
+        XCTAssertTrue(value.cliOnlyInstructions.contains("credential <id>"))
+        XCTAssertFalse(value.cliOnlyInstructions.contains("botbus-github"), "没有 MCP 的 agent 用不上")
+        XCTAssertFalse(injection().instructions.contains("credential"))
     }
 
     func testMakeRequiresUsableConfigurationAndReusesTokens() async throws {

@@ -50,6 +50,15 @@ public struct CodexMessageReader: MessageReader {
         return TranscriptWindow.latest(newestFirst.reversed(), limit: limit)
     }
 
+    public func summary(taskId: String) async throws -> TaskRecord? {
+        let threadId = try nativeTaskId(taskId, kind: .codex)
+        guard let reader = CodexThreadReader(paths: paths()) else { throw ConnectorError("没找到 Codex 历史库") }
+        guard let task = try reader.readTask(threadId: threadId, agentId: "") else {
+            throw ConnectorError("没找到这个会话的记录")
+        }
+        return task
+    }
+
     /// 翻页时每次从库里取多少行（倒序）。
     static let pageSize = 200
 
