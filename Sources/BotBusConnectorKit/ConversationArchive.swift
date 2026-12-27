@@ -192,7 +192,9 @@ public final class ConversationArchive: @unchecked Sendable {
             // 导入的都当成已读：第一次打开不该满屏未读。
             let current = ProtocolJSON.timestamp(now())
             var imported: [String: ConversationRecord] = [:]
-            for (id, firstSeenAt) in legacy.map(PhoneTaskArchive.load) ?? [:] {
+            // 写明类型：公开仓库的 CI 用 Swift 6.3，直接放进 for 里推不出来。
+            let legacyTasks: [String: String] = legacy.map(PhoneTaskArchive.load) ?? [:]
+            for (id, firstSeenAt) in legacyTasks {
                 imported[id] = ConversationRecord(taskId: id, startedBy: .phone, firstSeenAt: firstSeenAt,
                                                   lastReadAt: current)
             }
